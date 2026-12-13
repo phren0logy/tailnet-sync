@@ -11,14 +11,14 @@ namespace, storage (Automerge, SQLite, ...), merge and conflict rules, UI and
 scheduling. There are no extra keys and no pairing step: membership of the
 same tailnet, as reported by the local Tailscale daemon, is the credential.
 
-Status: pilot release `v0.1.2`, used by Dashtext and Heddly. Tested on
+Status: pilot release `v0.1.3`, used by Dashtext and Heddly. Tested on
 Linux, macOS and Windows (see [Platform notes](#platform-notes)); macOS and
-Windows support arrives in `v0.1.3`, pending the client check. Desktop only (see
+Windows support arrived in `v0.1.3`. Desktop only (see
 [docs/decisions.md](docs/decisions.md)). Not on crates.io; depend on
 a git tag:
 
 ```toml
-tailnet-sync = { git = "https://github.com/phren0logy/tailnet-sync", tag = "v0.1.2" }
+tailnet-sync = { git = "https://github.com/phren0logy/tailnet-sync", tag = "v0.1.3" }
 ```
 
 ## Model
