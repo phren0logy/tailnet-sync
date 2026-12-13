@@ -23,7 +23,7 @@ use serde::Serialize;
 use crate::Device;
 use crate::Network;
 use crate::Policy;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use crate::socket;
 use crate::socket::dial;
 use crate::tailnet::Cli;
@@ -478,6 +478,7 @@ mod tests {
         #[test]
         fn exchange_frames_both_ways() -> Result<()> {
             let (_dir, a, b, listener) = pair()?;
+            #[cfg(target_os = "linux")]
             assert_eq!(socket::interface(a.net.me.ip)?, "lo");
             let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
             let (mut server, mut client) = (server?, client?);
@@ -654,12 +655,14 @@ mod tests {
             Ok(())
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn interface_lookup_requires_an_owned_address() {
             assert!(socket::interface("127.0.0.2".parse().unwrap()).is_err());
             assert!(socket::interface("192.0.2.1".parse().unwrap()).is_err());
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn sockets_are_bound_to_the_interface_that_owns_the_address() -> Result<()> {
             // The kernel then routes only through that interface, so a

@@ -78,8 +78,7 @@ impl Policy {
         let mut file = NamedTempFile::new_in(dir)?;
         serde_json::to_writer_pretty(&mut file, self)?;
         file.as_file().sync_all()?;
-        file.persist(path)
-            .with_context(|| format!("replace {}", path.display()))?;
+        replace(file, path).with_context(|| format!("replace {}", path.display()))?;
         #[cfg(unix)]
         fs::File::open(dir)?.sync_all()?;
         Ok(())
@@ -194,6 +193,37 @@ fn unique_times<'de, D: Deserializer<'de>>(de: D) -> Result<BTreeMap<String, u64
     de.deserialize_map(Times)
 }
 
+/// Rename the temporary file over `path`.
+#[cfg(not(windows))]
+fn replace(file: NamedTempFile, path: &Path) -> std::io::Result<()> {
+    file.persist(path).map(drop).map_err(|e| e.error)
+}
+
+/// Rename the temporary file over `path`, retrying for up to two seconds.
+/// Windows refuses to replace a file while any process has it open, such as
+/// a reader in `Policy::load` or a virus scanner, so a single attempt
+/// fails often under normal use.
+#[cfg(windows)]
+fn replace(mut file: NamedTempFile, path: &Path) -> std::io::Result<()> {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut wait = std::time::Duration::from_millis(2);
+    loop {
+        match file.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                // 5 is access denied and 32 a sharing violation.
+                let busy = matches!(e.error.raw_os_error(), Some(5 | 32));
+                if !busy || std::time::Instant::now() >= end {
+                    return Err(e.error);
+                }
+                file = e.file;
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +325,33 @@ mod tests {
         let policy = Policy::load(&path)?;
         assert_eq!(policy.excluded.len(), 16);
         assert_eq!(policy.last_sync.len(), 16);
+        Ok(())
+    }
+
+    #[test]
+    fn updates_succeed_while_another_process_reads() -> Result<()> {
+        // On Windows a reader holding the file open makes a replace fail
+        // with "access denied"; updates must wait it out, not drop the change.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("policy.json");
+        Policy::update(&path, |p| p.pin("home"))?;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| -> Result<()> {
+            s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = fs::read(&path);
+                }
+            });
+            let result = (0..300).try_for_each(|n| {
+                Policy::update(&path, |p| {
+                    p.excluded.insert(format!("device-{n}"));
+                    Ok(())
+                })
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            result
+        })?;
+        assert_eq!(Policy::load(&path)?.excluded.len(), 300);
         Ok(())
     }
 

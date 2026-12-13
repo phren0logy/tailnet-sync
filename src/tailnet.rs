@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::mpsc;
@@ -90,9 +91,60 @@ pub(crate) fn verify_from(daemon: &dyn Daemon, network: &Network, ip: IpAddr) ->
 }
 
 fn cli(args: &[&str]) -> Result<Value> {
-    let stdout = run("tailscale", args, DAEMON_LIMIT)?;
+    let program = tailscale().context("cannot find the tailscale command")?;
+    let stdout = run(&program, args, DAEMON_LIMIT)?;
     serde_json::from_slice(&stdout).context("invalid Tailscale reply")
 }
+
+/// The Tailscale CLI: the first `tailscale` on `PATH`, then the standard
+/// install locations. Apps started from the macOS Finder or Windows Start
+/// menu often get a short `PATH` without it, and the Mac app's CLI is never
+/// on `PATH` unless the user adds it.
+fn tailscale() -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "tailscale.exe"
+    } else {
+        "tailscale"
+    };
+    let on_path = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name));
+    on_path.chain(installed()).find(|path| path.is_file())
+}
+
+#[cfg(target_os = "macos")]
+fn installed() -> Vec<PathBuf> {
+    [
+        // The Mac App Store and standalone apps.
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        // Homebrew on Apple silicon and Intel.
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ]
+    .map(PathBuf::from)
+    .into()
+}
+
+#[cfg(windows)]
+fn installed() -> Vec<PathBuf> {
+    std::env::var_os("ProgramFiles")
+        .map(|dir| PathBuf::from(dir).join(r"Tailscale\tailscale.exe"))
+        .into_iter()
+        .collect()
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn installed() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/usr/bin/tailscale"),
+        PathBuf::from("/usr/sbin/tailscale"),
+    ]
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// How long one `tailscale` command may take before it is killed.
 const DAEMON_LIMIT: Duration = Duration::from_secs(4);
@@ -103,15 +155,22 @@ const MAX_REPLY: u64 = 16 * 1024 * 1024;
 /// command is needed. Output is read on its own thread so a large reply
 /// cannot fill the pipe and stall the command. On timeout the command is
 /// killed and the call fails closed.
-fn run(program: &str, args: &[&str], limit: Duration) -> Result<Vec<u8>> {
+fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str], limit: Duration) -> Result<Vec<u8>> {
+    let program = program.as_ref();
+    let name = program.to_string_lossy();
     let end = Instant::now() + limit;
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // Without this, a GUI app flashes a console window for every call.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+    let mut child = command
         .spawn()
-        .with_context(|| format!("cannot run {program}"))?;
+        .with_context(|| format!("cannot run {name}"))?;
     let mut stdout = child.stdout.take().context("missing command output")?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -129,7 +188,7 @@ fn run(program: &str, args: &[&str], limit: Duration) -> Result<Vec<u8>> {
         if Instant::now() >= end {
             let _ = child.kill();
             let _ = child.wait();
-            anyhow::bail!("{program} did not answer within {} s", limit.as_secs());
+            anyhow::bail!("{name} did not answer within {} s", limit.as_secs());
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -139,7 +198,7 @@ fn run(program: &str, args: &[&str], limit: Duration) -> Result<Vec<u8>> {
     let bytes = rx
         .recv_timeout(left)
         .context("command output did not finish")??;
-    ensure!(bytes.len() as u64 <= MAX_REPLY, "oversized {program} reply");
+    ensure!(bytes.len() as u64 <= MAX_REPLY, "oversized {name} reply");
     ensure!(status.success(), "Tailscale identity unavailable");
     Ok(bytes)
 }
