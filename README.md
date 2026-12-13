@@ -140,9 +140,13 @@ revisit each one, are in [docs/alternatives.md](docs/alternatives.md).
 ## Development
 
 ```sh
-cargo test
-cargo clippy --all-targets
+scripts/check.sh
 ```
+
+This is the project's CI and runs locally. It checks formatting, runs
+clippy and the tests on the host, then uses Rust containers (Podman or
+Docker) to check the minimum supported Rust version and that the crate
+compiles for macOS and Windows. Run it before every push and tag.
 
 Tests are synthetic: they use fake daemon replies over loopback and never
 call Tailscale or touch real app data.
