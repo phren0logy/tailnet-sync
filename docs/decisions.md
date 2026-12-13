@@ -44,9 +44,9 @@ Rules both apps follow:
 - `last_sync` is recorded only after both ends have committed, inside a
   `Policy::update` closure that re-checks `allows`. A partial exchange never
   records a sync.
-- Identity is re-checked by the session around each frame and at batch
-  boundaries; local policy is re-checked before every write, using the
-  session's own tailnet and peer IDs.
+- Identity is re-checked by the session before each send, after each
+  receive, and at batch boundaries; local policy is re-checked before every
+  write, using the session's own tailnet and peer IDs.
 - Apps pass a recent `discover()` result to each connection, refreshed each
   sync cycle or after a failed connection (not for every incoming
   connection), and rebuild the listener if this device's Tailscale address

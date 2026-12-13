@@ -232,10 +232,12 @@ impl Session {
         self.check()?;
         write(&mut self.stream, data, MAX_FRAME)
     }
-    /// Check, receive one frame, then check again. A frame that arrives
-    /// after the peer was excluded is discarded with an error.
+    /// Receive one frame, then check. A frame that arrives after the peer
+    /// was excluded or lost its identity is discarded with an error, so
+    /// nothing unchecked is ever returned. (There is no check before the
+    /// read: it would only fail sooner, at the cost of a second daemon
+    /// round per frame.)
     pub fn receive(&mut self) -> Result<Vec<u8>> {
-        self.check()?;
         let data = read(&mut self.stream, MAX_FRAME)?;
         self.check()?;
         Ok(data)
@@ -548,9 +550,10 @@ mod tests {
             assert!(server.check().is_err());
             assert!(server.send(b"x").is_err());
             // The excluded side keeps nothing either: a frame already in
-            // flight is read and then discarded by the second check.
+            // flight is read and then discarded by the check after the read.
             client.send(b"after")?;
-            assert!(server.receive().is_err());
+            let error = format!("{:#}", server.receive().unwrap_err());
+            assert!(error.contains("sync paused"), "{error}");
             // The peer's own policy is independent; it fails on transport.
             Ok(())
         }
@@ -567,7 +570,8 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(200));
                 a.exclude("b").unwrap();
                 client.send(b"late").unwrap();
-                assert!(waiting.join().unwrap().is_err());
+                let error = format!("{:#}", waiting.join().unwrap().unwrap_err());
+                assert!(error.contains("sync paused"), "{error}");
             });
             Ok(())
         }

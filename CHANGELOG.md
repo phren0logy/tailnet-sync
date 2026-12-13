@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+No API or eligibility changes.
+
+- `receive` no longer checks before reading, only after. The check before
+  the read could only fail sooner; the check after it is the one that
+  discards a frame from an excluded or changed peer, and it is unchanged.
+  A round trip now runs four checks instead of six, about a third faster.
+  Measured per check: about 17 ms on Linux, 105 ms on Windows, 130 ms on
+  macOS.
+- `examples/exchange.rs` has a `bench` mode.
+
 ## 0.1.4 — 2026-12-13
 
 No API or eligibility changes.
