@@ -1,0 +1,354 @@
+//! The local Tailscale daemon is the identity authority. Request bodies, DNS
+//! lookups and client-supplied headers are never sources of peer identity.
+use std::collections::HashSet;
+use std::net::IpAddr;
+use std::process::Command;
+
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::ensure;
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub ip: IpAddr,
+    pub online: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Network {
+    pub me: Device,
+    pub peers: Vec<Device>,
+    pub tailnet: String,
+}
+
+/// Discover candidates only. Verify the actual socket peer before exchanging
+/// data. Persist the stable tailnet ID with the library across restarts.
+pub fn discover() -> Result<Network> {
+    discover_with(&cli(&["status", "--json"])?, whois)
+}
+
+/// Call with the connected socket's peer_addr().ip() on both sides. Repeat
+/// discovery so an account switch, IP reassignment or removal stops the sync.
+pub fn verify(network: &Network, ip: IpAddr) -> Result<Device> {
+    verify_with(network, ip, &cli(&["status", "--json"])?, whois)
+}
+
+fn cli(args: &[&str]) -> Result<Value> {
+    let result = Command::new("timeout")
+        .args(["-k", "1s", "4s", "tailscale"])
+        .args(args)
+        .output()
+        .context("cannot run Tailscale with timeout")?;
+    ensure!(result.status.success(), "Tailscale identity unavailable");
+    serde_json::from_slice(&result.stdout).context("invalid Tailscale reply")
+}
+
+fn whois(ip: IpAddr) -> Result<Value> {
+    cli(&["whois", "--json", &ip.to_string()])
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .with_context(|| format!("missing Tailscale {key}"))
+}
+
+fn dns(value: &str) -> String {
+    value
+        .strip_suffix('.')
+        .unwrap_or(value)
+        .to_ascii_lowercase()
+}
+
+fn label(name: &str, suffix: &str) -> Result<String> {
+    let fqdn = dns(name);
+    let host = fqdn
+        .strip_suffix(suffix)
+        .and_then(|prefix| prefix.strip_suffix('.'))
+        .context("outside this tailnet")?;
+    ensure!(
+        !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "expected a single Tailscale host label"
+    );
+    Ok(host.to_owned())
+}
+
+fn eligible(node: &Value) -> bool {
+    let unset = |v: &Value| v.is_null() || v == false;
+    let zero = |v: &Value| v.is_null() || v == 0;
+    unset(&node["Expired"])
+        && unset(&node["ShareeNode"])
+        && unset(&node["Hostinfo"]["ShareeNode"])
+        && unset(&node["IsSharedIn"])
+        && zero(&node["AltSharerUserID"])
+        && zero(&node["Sharer"])
+}
+
+fn device(entry: &Value, suffix: &str) -> Result<Device> {
+    ensure!(
+        entry["InNetworkMap"] == true && eligible(entry),
+        "ineligible device"
+    );
+    let mut addresses = entry["TailscaleIPs"]
+        .as_array()
+        .context("missing Tailscale addresses")?
+        .iter()
+        .filter_map(|v| v.as_str()?.parse::<IpAddr>().ok())
+        .filter(IpAddr::is_ipv4);
+    let ip = addresses.next().context("no Tailscale IPv4 address")?;
+    ensure!(addresses.next().is_none(), "ambiguous IPv4 identity");
+    Ok(Device {
+        id: field(entry, "ID")?.to_owned(),
+        name: label(field(entry, "DNSName")?, suffix)?,
+        ip,
+        online: entry["Online"] == true,
+    })
+}
+
+fn check_identity(
+    reply: &Value,
+    device: &Device,
+    tailnet: &str,
+    suffix: &str,
+    local: bool,
+) -> Result<()> {
+    let node = &reply["Node"];
+    ensure!(
+        eligible(node) && node["MachineAuthorized"] != false,
+        "device ineligible"
+    );
+    ensure!(
+        field(node, "StableID")? == device.id,
+        "device identity changed"
+    );
+    // Peer whois normally omits StableTailnetID. Require it on self, and
+    // validate it on peers whenever supplied. Check the node's own addresses,
+    // never AllowedIPs, which can include a subnet route or exit node.
+    if local || !node["StableTailnetID"].is_null() {
+        ensure!(
+            field(node, "StableTailnetID")? == tailnet,
+            "tailnet changed"
+        );
+    }
+    ensure!(
+        label(field(node, "Name")?, suffix)? == device.name,
+        "node name changed"
+    );
+    let address = format!("{}/32", device.ip);
+    ensure!(
+        node["Addresses"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|v| v == &address)),
+        "address is not owned by the node"
+    );
+    Ok(())
+}
+
+fn suffix(status: &Value) -> Result<String> {
+    let suffix = dns(field(&status["CurrentTailnet"], "MagicDNSSuffix")?);
+    ensure!(
+        suffix.split('.').all(|s| !s.is_empty()),
+        "invalid tailnet suffix"
+    );
+    Ok(suffix)
+}
+
+fn discover_with(status: &Value, lookup: impl Fn(IpAddr) -> Result<Value>) -> Result<Network> {
+    ensure!(status["BackendState"] == "Running", "Tailscale is offline");
+    let tailnet = field(&status["CurrentTailnet"], "StableID")?.to_owned();
+    let suffix = suffix(status)?;
+    let me = device(&status["Self"], &suffix)?;
+    check_identity(&lookup(me.ip)?, &me, &tailnet, &suffix, true)?;
+    let mut ids = HashSet::from([me.id.clone()]);
+    let mut ips = HashSet::from([me.ip]);
+    let mut peers = Vec::new();
+    if !status["Peer"].is_null() {
+        for entry in status["Peer"]
+            .as_object()
+            .context("invalid peers")?
+            .values()
+        {
+            // Tailscale also lists shared machines and stale cached peers.
+            let Ok(peer) = device(entry, &suffix) else {
+                continue;
+            };
+            ensure!(
+                ids.insert(peer.id.clone()) && ips.insert(peer.ip),
+                "ambiguous Tailscale peer"
+            );
+            peers.push(peer);
+        }
+    }
+    peers.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(Network { me, peers, tailnet })
+}
+
+fn verify_with(
+    network: &Network,
+    ip: IpAddr,
+    status: &Value,
+    lookup: impl Fn(IpAddr) -> Result<Value>,
+) -> Result<Device> {
+    let before = network
+        .peers
+        .iter()
+        .find(|p| p.ip == ip)
+        .context("unknown socket peer")?;
+    let now = discover_with(status, &lookup)?;
+    ensure!(
+        now.tailnet == network.tailnet && now.me.id == network.me.id && now.me.ip == network.me.ip,
+        "local Tailscale identity changed"
+    );
+    let peer = now
+        .peers
+        .into_iter()
+        .find(|p| p.ip == ip && p.id == before.id)
+        .context("socket peer changed")?;
+    check_identity(&lookup(ip)?, &peer, &now.tailnet, &suffix(status)?, false)?;
+    Ok(peer)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn status() -> Value {
+        json!({
+            "BackendState":"Running",
+            "CurrentTailnet":{"StableID":"home", "MagicDNSSuffix":"Example.ts.net"},
+            "Self":{"ID":"a", "DNSName":"A.example.ts.net.", "InNetworkMap":true,
+                    "TailscaleIPs":["100.64.1.1"], "Online":true},
+            "Peer":{"key":{"ID":"b", "DNSName":"B.example.ts.net.", "InNetworkMap":true,
+                           "TailscaleIPs":["fd7a:115c:a1e0::1","100.64.1.2"], "Online":true}}
+        })
+    }
+
+    fn reply(ip: IpAddr) -> Result<Value> {
+        match ip.to_string().as_str() {
+            "100.64.1.1" => Ok(json!({"Node":{"StableID":"a", "StableTailnetID":"home",
+                "Name":"a.example.ts.net", "Addresses":["100.64.1.1/32"]}})),
+            "100.64.1.2" => Ok(json!({"Node":{"StableID":"b", "Name":"b.EXAMPLE.ts.net",
+                "Addresses":["100.64.1.2/32"]}})),
+            _ => anyhow::bail!("unexpected address"),
+        }
+    }
+
+    #[test]
+    fn peer_whois_can_omit_tailnet_id_but_not_its_node_id() -> Result<()> {
+        let net = discover_with(&status(), reply)?;
+        let peer = &net.peers[0];
+        assert_eq!(peer.name, "b");
+        assert_eq!(verify_with(&net, peer.ip, &status(), reply)?, *peer);
+        assert!(verify_with(&net, net.me.ip, &status(), reply).is_err());
+        assert!(verify_with(&net, "127.0.0.1".parse()?, &status(), reply).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn skip_shared_expired_stale_and_wrong_suffix_candidates() -> Result<()> {
+        for (key, value) in [
+            ("ShareeNode", json!(true)),
+            ("AltSharerUserID", json!(42)),
+            ("Expired", json!(true)),
+            ("InNetworkMap", json!(false)),
+            ("DNSName", json!("b.wrongexample.ts.net")),
+            ("DNSName", json!("b.example.ts.net.evil")),
+            ("DNSName", json!("b.other.example.ts.net")),
+            ("DNSName", Value::Null),
+            ("ID", Value::Null),
+        ] {
+            let mut s = status();
+            s["Peer"]["key"][key] = value;
+            assert!(discover_with(&s, reply)?.peers.is_empty(), "{key}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn whois_must_confirm_exact_peer_and_address() -> Result<()> {
+        let net = discover_with(&status(), reply)?;
+        let ip = net.peers[0].ip;
+        for (key, value) in [
+            ("StableID", Value::Null),
+            ("StableID", json!("other")),
+            ("StableTailnetID", json!("elsewhere")),
+            ("Hostinfo", json!({"ShareeNode":true})),
+            ("Sharer", json!(12)),
+            ("Expired", json!(true)),
+            ("Name", json!("b.other.ts.net")),
+            ("Addresses", json!(["100.64.1.2/24"])),
+            ("Addresses", Value::Null),
+        ] {
+            let changed = |addr| {
+                let mut response = reply(addr)?;
+                if addr == ip {
+                    response["Node"][key] = value.clone();
+                    response["Node"]["AllowedIPs"] = json!(["100.64.1.2/32"]);
+                }
+                Ok(response)
+            };
+            assert!(verify_with(&net, ip, &status(), changed).is_err(), "{key}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_address_or_id_stops_discovery() {
+        for (id, address) in [
+            ("b", "100.64.1.3"),
+            ("c", "100.64.1.2"),
+            ("c", "100.64.1.1"),
+        ] {
+            let mut s = status();
+            s["Peer"]["other"] = json!({"ID":id, "DNSName":"c.example.ts.net",
+                 "TailscaleIPs":[address], "InNetworkMap":true});
+            assert!(discover_with(&s, reply).is_err());
+        }
+    }
+
+    #[test]
+    fn account_switch_removal_and_reassigned_address_stop_exchange() -> Result<()> {
+        let net = discover_with(&status(), reply)?;
+        let ip = net.peers[0].ip;
+        let mut s = status();
+        s["CurrentTailnet"]["StableID"] = json!("other");
+        assert!(
+            verify_with(&net, ip, &s, |addr| {
+                let mut response = reply(addr)?;
+                response["Node"]["StableTailnetID"] = json!("other");
+                Ok(response)
+            })
+            .is_err()
+        );
+        let mut s = status();
+        s["Peer"]["key"]["ID"] = json!("new-owner");
+        assert!(verify_with(&net, ip, &s, reply).is_err());
+        s["Peer"] = Value::Null;
+        assert!(verify_with(&net, ip, &s, reply).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_self_identity_and_offline_daemon_fail_closed() {
+        assert!(
+            discover_with(&status(), |addr| {
+                let mut response = reply(addr)?;
+                response["Node"]["StableTailnetID"] = Value::Null;
+                Ok(response)
+            })
+            .is_err()
+        );
+        let mut s = status();
+        s["Self"]["DNSName"] = json!("a.elsewhere.ts.net");
+        assert!(discover_with(&s, reply).is_err());
+        let mut s = status();
+        s["BackendState"] = json!("Stopped");
+        assert!(discover_with(&s, reply).is_err());
+    }
+}
