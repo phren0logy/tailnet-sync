@@ -109,18 +109,28 @@ it, keep your own durable state, and retry later with a new session.
 
 ## Prior art
 
-- [`tailscale-localapi`](https://docs.rs/tailscale-localapi) and
-  [`tslocal`](https://docs.rs/tslocal) are typed clients for the daemon's
-  LocalAPI. Neither exposes the stable tailnet ID this crate pins to, and
-  their structs default missing fields to `false`/`0`, which is unsafe for
-  fail-closed membership checks. This crate reads the daemon's JSON directly
-  and treats missing required fields as errors.
-- [`tailscale-rs`](https://github.com/tailscale/tailscale-rs) embeds a
-  separate Tailscale node in the process; it cannot vouch for peers of the
-  system daemon.
-- [`tsnet`](https://pkg.go.dev/tailscale.com/tsnet) (Go) offers listeners
-  and `WhoIs` for an embedded node; there is no Rust equivalent for the
-  system daemon.
+Surveyed on crates.io in December 2026 (lib.rs refused automated search):
+
+- [`truffle`](https://crates.io/crates/truffle) is the closest match: an
+  actively developed, well-tested MIT mesh library with WhoIs-verified
+  peers. It runs an embedded Tailscale node (a downloaded Go `tsnet` sidecar)
+  per app, so each app joins the tailnet as an extra device with its own
+  login, and identity belongs to that node rather than the real device. That
+  conflicts with "no extra keys or pairing" and per-device exclusions.
+- [`libtailscale`](https://crates.io/crates/libtailscale),
+  [`tsnet`](https://crates.io/crates/tsnet) and
+  [`tailscale-rs`](https://github.com/tailscale/tailscale-rs) embed a node
+  in the same way; none can vouch for peers of the system daemon.
+- [`tailscale-localapi`](https://docs.rs/tailscale-localapi),
+  [`tslocal`](https://docs.rs/tslocal), `tailscale-cli` and
+  `flashmind-tailscale` are daemon clients. None reads the stable tailnet ID
+  this crate pins to, and typed structs default missing fields to
+  `false`/`0`, which is unsafe for fail-closed membership checks.
+- [`iroh`](https://crates.io/crates/iroh) is robust but dials by its own
+  public keys, which would add the key exchange this crate avoids.
+- [`samod`](https://crates.io/crates/samod) (automerge-repo in Rust) is
+  app-level document sync, not a transport. An app could run its sync
+  messages over a `Session`.
 
 ## Development
 
