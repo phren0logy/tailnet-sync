@@ -131,8 +131,9 @@ it, keep your own durable state, and retry later with a new session.
 ## Platform notes
 
 - Tested platforms. Linux runs the full suite. On macOS the build,
-  the tests and a real exchange with a Linux peer pass, with the Mac
-  connecting. Ten synthetic session tests skip there because macOS answers
+  the tests and real exchanges with a Linux peer pass in both directions
+  (the Mac connecting in this repo's smoke test, and listening in
+  Dashtext's paired test). Ten synthetic session tests skip there because macOS answers
   only on 127.0.0.1; add aliases with
   `sudo ifconfig lo0 alias 127.0.0.N up` (N = 2, 3, 4) to run them. On
   Windows a real exchange with a Linux peer passes, and the full suite
@@ -146,9 +147,10 @@ it, keep your own durable state, and retry later with a new session.
 - On Windows, a policy save retries for up to 2 seconds while another
   process has the file open, because Windows refuses to replace an open
   file.
-- An OS firewall can block or prompt for the listening side. This was not
-  an issue on the tested Mac (firewall off); signed apps are allowed by
-  default when it is on.
+- An OS firewall can block or prompt for the listening side. On Windows,
+  Tailscale's own "Tailscale-In" firewall rule allows inbound connections
+  to the Tailscale address. On macOS the firewall is off by default; when
+  it is on, signed apps are allowed and unsigned ones prompt.
 - Each daemon query is
   limited to 4 seconds and a 16 MiB reply; the crate kills a command that
   takes longer, with no external `timeout` command.
