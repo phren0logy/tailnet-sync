@@ -136,6 +136,8 @@ We reviewed existing libraries in December 2026, including Tailscale's own
 extra keys, extra devices or weaker identity checks, so we are not using them
 for now. We will keep reviewing them. The reasons, and what would make us
 revisit each one, are in [docs/alternatives.md](docs/alternatives.md).
+Other product decisions, such as same-owner sync and desktop only, are in
+[docs/decisions.md](docs/decisions.md).
 
 ## Development
 
