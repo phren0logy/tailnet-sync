@@ -2,11 +2,15 @@
 //!
 //! On one device:     cargo run --example exchange -- listen [count]
 //! On the other:      cargo run --example exchange -- connect <peer-name>
+//! Or, to measure:    cargo run --release --example exchange -- bench <peer-name> [count]
 //!
 //! The listener echoes every frame from `count` sessions (default 1). The
 //! connecting side sends frames of 0 bytes, 5 bytes, 1 MiB and `MAX_FRAME`
 //! and checks each echo. Both sides use a throwaway policy file and the
 //! namespace `tailnet-sync-smoke/1` on port 49390, so no app data is touched.
+//! `bench` times `Session::check` on this device, then `count` round trips
+//! (default 50) of 1 KiB frames. Each round trip includes the identity and
+//! policy checks on both devices.
 use std::time::Instant;
 
 use anyhow::Context;
@@ -75,7 +79,37 @@ fn main() -> Result<()> {
                 started.elapsed().as_millis()
             );
         }
-        _ => anyhow::bail!("usage: exchange listen [count] | exchange connect <peer-name>"),
+        Some("bench") => {
+            let name = args.get(1).context("bench needs a peer name")?;
+            let count: u32 = args.get(2).map_or(Ok(50), |n| n.parse())?;
+            let peer = net
+                .peers
+                .iter()
+                .find(|p| &p.name == name)
+                .with_context(|| format!("{name} is not an eligible peer"))?;
+            let mut session = Session::connect(&net, peer, PORT, APP, &policy)?;
+            let started = Instant::now();
+            for _ in 0..10 {
+                session.check()?;
+            }
+            let check = started.elapsed().as_secs_f64() * 1000.0 / 10.0;
+            let frame = vec![7u8; 1024];
+            let started = Instant::now();
+            for _ in 0..count {
+                session.send(&frame)?;
+                ensure!(session.receive()? == frame, "echo differs");
+            }
+            let total = started.elapsed().as_secs_f64();
+            println!(
+                "{os}: check {check:.0} ms; {count} round trips of 1 KiB in {:.1} s = {:.0} ms each, {:.1} per second",
+                total,
+                total * 1000.0 / f64::from(count),
+                f64::from(count) / total
+            );
+        }
+        _ => anyhow::bail!(
+            "usage: exchange listen [count] | exchange connect <peer-name> | exchange bench <peer-name> [count]"
+        ),
     }
     Ok(())
 }
