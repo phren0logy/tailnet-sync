@@ -11,8 +11,14 @@ namespace, storage (Automerge, SQLite, ...), merge and conflict rules, UI and
 scheduling. There are no extra keys and no pairing step: membership of the
 same tailnet, as reported by the local Tailscale daemon, is the credential.
 
-Status: pilot, used by Dashtext and Omatags. Linux is the tested platform.
-Pin an exact git revision until a release is tagged.
+Status: pilot release `v0.1.0`, used by Dashtext and Omatags. Linux is the
+tested platform; macOS and Windows builds compile but are untested. Desktop
+only (see [docs/decisions.md](docs/decisions.md)). Not on crates.io; depend on
+a git tag:
+
+```toml
+tailnet-sync = { git = "https://github.com/phren0logy/tailnet-sync", tag = "v0.1.0" }
+```
 
 ## Model
 
@@ -22,11 +28,13 @@ Pin an exact git revision until a release is tagged.
   at the start of a session is a consistency check, not a credential.
 - **Eligible devices** are this person's own devices: in the current
   tailnet's network map, owned by the same Tailscale user as this device,
-  untagged, authorized, not expired, not shared in from another tailnet,
+  untagged, not expired, not shared in from another tailnet,
   with exactly one Tailscale IPv4 address and a single-label name under the
   tailnet's MagicDNS suffix. Other members' devices in a shared or work
-  tailnet are never eligible. Any ambiguity (two devices with one ID or
-  address) stops discovery.
+  tailnet are never eligible. This device must also be authorized; peer
+  lookups omit that flag, and Tailscale leaves unauthorized peers out of the
+  network map. Any ambiguity (two devices with one ID or address) stops
+  discovery.
 - **Policy is per app and local.** Sync is on by default. Each app stores a
   `Policy` file with `enabled`, the pinned stable tailnet ID, `excluded`
   device IDs and `last_sync` times. Only a missing file means "first run";
@@ -81,10 +89,10 @@ fn main() -> anyhow::Result<()> {
 | --- | --- |
 | `discover() -> Network` | Ask the daemon for this device (`me`), eligible `peers` and the stable `tailnet` ID. Candidates only. |
 | `verify(&Network, IpAddr) -> Device` | Re-run discovery and `whois` for a socket's peer address. Sessions call this for you. |
-| `Device { id, name, ip, online }` | `id` is Tailscale's stable node ID; use it for exclusions and receipts. `name` is the MagicDNS host label. |
+| `Device { id, name, ip, online }` | `id` is Tailscale's stable node ID; use it for exclusions and receipts (it changes if the device logs out and back in). `name` is the MagicDNS host label, for display only. |
 | `Policy` | `load`, `save`, `update`, `pin`, `allows`. Prefer `update` for writes; it locks `<path>.lock`. |
 | `listen(&Network, port) -> TcpListener` | Listener on the Tailscale address, interface-bound on Linux, `SO_REUSEADDR` for quick restarts (never a shared live port). |
-| `Session::connect` / `Session::accept` | Open a session. `app` is the protocol name and namespace, such as `"omatags/1"`; both ends must match. |
+| `Session::connect` / `Session::accept` | Open a session. `app` is the protocol name, version and namespace, such as `"omatags/2"`; both ends must match exactly, so bump it when your wire format changes. |
 | `Session::send` / `receive` | One frame each, at most `MAX_FRAME` (2 MiB), 12 s deadline per frame. |
 | `Session::peer`, `tailnet`, `check` | The verified peer, the pinned tailnet ID, and an explicit re-check. |
 
@@ -152,6 +160,13 @@ compiles for macOS and Windows. Run it before every push and tag.
 
 Tests are synthetic: they use fake daemon replies over loopback and never
 call Tailscale or touch real app data.
+
+## Versioning
+
+Changes are listed in [CHANGELOG.md](CHANGELOG.md). Within `0.1.x` the API
+only grows: no signature changes or removals. Changes that make eligibility
+stricter (as the same-owner rule did) are released only after both apps pass
+their synthetic two-device tests on the exact revision.
 
 ## License
 

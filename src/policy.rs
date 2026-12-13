@@ -19,12 +19,17 @@ use tempfile::NamedTempFile;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// One app's sync settings, stored as JSON. The default is sync on, not yet
+/// pinned to a tailnet, nothing excluded.
 pub struct Policy {
+    /// Master switch for this app's sync.
     pub enabled: bool,
+    /// The stable tailnet ID sync is pinned to; `None` until the first pin.
     // Require an explicit null for an unpinned policy. Serde normally treats
     // a missing Option as None, which could silently drop the network pin.
     #[serde(deserialize_with = "Option::deserialize")]
     pub tailnet: Option<String>,
+    /// Device IDs that must never sync with this app.
     pub excluded: BTreeSet<String>,
     /// Last successful sync by ID, in Unix seconds.
     #[serde(deserialize_with = "unique_times")]
@@ -43,6 +48,8 @@ impl Default for Policy {
 }
 
 impl Policy {
+    /// Read the policy. A missing file gives the default; any other problem
+    /// (malformed JSON, unknown fields, a symlink) is an error, never a reset.
     pub fn load(path: &Path) -> Result<Self> {
         match fs::symlink_metadata(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
@@ -107,6 +114,8 @@ impl Policy {
         Ok(value)
     }
 
+    /// Pin sync to `tailnet` on first use. Fails if sync is off or already
+    /// pinned to a different tailnet, for example after an account switch.
     pub fn pin(&mut self, tailnet: &str) -> Result<()> {
         ensure!(self.enabled, "sync is disabled");
         ensure!(valid_name(tailnet), "invalid tailnet");
@@ -117,6 +126,7 @@ impl Policy {
         Ok(())
     }
 
+    /// Whether sync is on, pinned to `tailnet`, and `id` is not excluded.
     #[must_use]
     pub fn allows(&self, tailnet: &str, id: &str) -> bool {
         self.enabled

@@ -9,18 +9,30 @@ use anyhow::Result;
 use anyhow::ensure;
 use serde_json::Value;
 
+/// One device as the local daemon reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
+    /// Tailscale's stable node ID. Use it for exclusions and receipts. It
+    /// changes if the device logs out and back in.
     pub id: String,
+    /// The MagicDNS host label, such as `laptop`. For display only; never
+    /// use it as identity.
     pub name: String,
+    /// The device's single Tailscale IPv4 address.
     pub ip: IpAddr,
+    /// Whether the daemon currently sees the device as online.
     pub online: bool,
 }
 
+/// A snapshot of this device and its eligible peers. Discover again
+/// periodically; sessions compare every frame against a fresh daemon reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Network {
+    /// This device.
     pub me: Device,
+    /// Eligible peers: the same owner's other devices, sorted by ID.
     pub peers: Vec<Device>,
+    /// The stable tailnet ID. Pin it in the policy with [`Policy::pin`](crate::Policy::pin).
     pub tailnet: String,
 }
 
