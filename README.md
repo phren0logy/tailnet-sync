@@ -11,7 +11,7 @@ namespace, storage (Automerge, SQLite, ...), merge and conflict rules, UI and
 scheduling. There are no extra keys and no pairing step: membership of the
 same tailnet, as reported by the local Tailscale daemon, is the credential.
 
-Status: pilot release `v0.1.1`, used by Dashtext and Heddly. Linux only
+Status: pilot release `v0.1.2`, used by Dashtext and Heddly. Linux only
 today. macOS and Windows builds compile but have never run: they need the
 `tailscale` command on the search path (on macOS it lives inside the
 Tailscale app), and the interface binding is Linux-only. Desktop only (see
@@ -19,7 +19,7 @@ Tailscale app), and the interface binding is Linux-only. Desktop only (see
 a git tag:
 
 ```toml
-tailnet-sync = { git = "https://github.com/phren0logy/tailnet-sync", tag = "v0.1.1" }
+tailnet-sync = { git = "https://github.com/phren0logy/tailnet-sync", tag = "v0.1.2" }
 ```
 
 ## Model
