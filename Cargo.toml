@@ -2,7 +2,7 @@
 
 [package]
 name = "tailnet-sync"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.89"
 description = "Tailscale-verified, policy-checked framed sessions between one person's devices"

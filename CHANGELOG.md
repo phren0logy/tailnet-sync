@@ -1,11 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 — 2026-12-13
 
 No API or eligibility changes.
 
-- macOS and Windows tested: build, tests and a real exchange with a Linux
-  peer on each (Windows tests on the GNU toolchain so far).
+- macOS and Windows tested: build, clippy, tests and a real exchange with
+  a Linux peer on each (Windows on MSVC with Build Tools 17.14; macOS also
+  as the listener in Dashtext's paired test).
 - The `tailscale` command is also found in the Mac app bundle, Homebrew and
   `%ProgramFiles%\Tailscale`, not just on the search path.
 - Windows: no console window when running `tailscale`; policy saves retry

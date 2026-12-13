@@ -13,7 +13,7 @@ same tailnet, as reported by the local Tailscale daemon, is the credential.
 
 Status: pilot release `v0.1.2`, used by Dashtext and Heddly. Tested on
 Linux, macOS and Windows (see [Platform notes](#platform-notes)); macOS and
-Windows support is on `main` and not yet tagged. Desktop only (see
+Windows support arrives in `v0.1.3`, pending the client check. Desktop only (see
 [docs/decisions.md](docs/decisions.md)). Not on crates.io; depend on
 a git tag:
 
@@ -136,8 +136,8 @@ it, keep your own durable state, and retry later with a new session.
   Dashtext's paired test). Ten synthetic session tests skip there because macOS answers
   only on 127.0.0.1; add aliases with
   `sudo ifconfig lo0 alias 127.0.0.N up` (N = 2, 3, 4) to run them. On
-  Windows a real exchange with a Linux peer passes, and the full suite
-  passes on the GNU toolchain.
+  Windows the full suite (including the session tests) and a real exchange
+  with a Linux peer pass on the MSVC toolchain.
 - Finds the `tailscale` command on the search path, then in the standard
   install locations: the Mac app bundle
   (`/Applications/Tailscale.app/Contents/MacOS/Tailscale`), Homebrew, and
