@@ -1,10 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 — 2026-12-13
 
-Documentation only: product decisions and the ownership split (`docs/decisions.md`), alternatives
-considered (`docs/alternatives.md`), API docs for every public item, local
-checks (`scripts/check.sh`) in place of hosted CI.
+Fixes from an outside review. No API changes.
+
+- A signal delivered to the app no longer ends a session: interrupted socket
+  reads and writes are retried. A socket timeout now reports "frame timed
+  out".
+- Sessions set `TCP_NODELAY`, so small frames no longer wait for a delayed
+  ACK (about 40 ms).
+- `Policy::save` and `Policy::update` accept a bare file name such as
+  `policy.json`; before, they replaced the file and then reported an error.
+- `listen` sets `SO_REUSEADDR` only on Unix; on Windows it would let another
+  program share the port.
+- Docs: Linux only today (macOS and Windows lack `timeout`); the 12 s
+  deadline includes waiting for the peer; listeners should refresh
+  discovery on a timer, not per connection; `Policy::update` is not
+  re-entrant; `listen` does not block same-machine connections.
+- Also documented: product decisions and the ownership split
+  (`docs/decisions.md`), alternatives considered (`docs/alternatives.md`),
+  API docs for every public item, local checks (`scripts/check.sh`) in place
+  of hosted CI.
 
 ## 0.1.0 — 2026-12-13
 

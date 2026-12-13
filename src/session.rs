@@ -2,6 +2,7 @@
 //! own daemon. A hello is a consistency check, never an identity credential.
 #[cfg(test)]
 use std::fs;
+use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
 #[cfg(test)]
@@ -32,6 +33,9 @@ use crate::tailnet::verify_from;
 /// Largest frame [`Session::send`] and [`Session::receive`] accept.
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
+/// Each frame, including the wait for the peer to start sending it, must
+/// finish within this time. A full 2 MiB frame therefore needs roughly
+/// 1.4 Mbit/s.
 const TIMEOUT: Duration = Duration::from_secs(12);
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -59,13 +63,31 @@ fn remaining(end: Instant) -> Result<Duration> {
         .filter(|v| !v.is_zero())
         .context("frame timed out")
 }
+/// Run one socket call, retrying if a signal interrupted it. Linux never
+/// restarts a read or write on a socket with a timeout after a signal
+/// handler runs, so without this any signal in the app could end a session.
+/// A timeout surfaces as `None`, so the caller reports "frame timed out".
+fn retry(mut call: impl FnMut() -> std::io::Result<usize>) -> Result<Option<usize>> {
+    loop {
+        match call() {
+            Ok(n) => return Ok(Some(n)),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
 fn write(stream: &mut TcpStream, data: &[u8], limit: usize) -> Result<()> {
     ensure!(data.len() <= limit, "oversized frame");
     let end = Instant::now() + TIMEOUT;
     for mut bytes in [&(data.len() as u32).to_be_bytes()[..], data] {
         while !bytes.is_empty() {
             stream.set_write_timeout(Some(remaining(end)?))?;
-            let n = stream.write(bytes)?;
+            let Some(n) = retry(|| stream.write(bytes))? else {
+                continue;
+            };
             ensure!(n != 0, "connection closed");
             bytes = &bytes[n..];
         }
@@ -77,7 +99,9 @@ fn read(stream: &mut TcpStream, limit: usize) -> Result<Vec<u8>> {
     let mut fill = |mut bytes: &mut [u8]| -> Result<()> {
         while !bytes.is_empty() {
             stream.set_read_timeout(Some(remaining(end)?))?;
-            let n = stream.read(bytes)?;
+            let Some(n) = retry(|| stream.read(bytes))? else {
+                continue;
+            };
             ensure!(n != 0, "incomplete frame");
             bytes = &mut bytes[n..];
         }
@@ -148,6 +172,9 @@ impl Session {
         path: &Path,
     ) -> Result<Self> {
         ensure!(!app.is_empty(), "missing app name");
+        // The length prefix and payload are separate writes; without this,
+        // small frames can wait for a delayed ACK (about 40 ms).
+        stream.set_nodelay(true)?;
         ensure!(
             stream.local_addr()?.ip() == net.me.ip,
             "wrong local endpoint"
@@ -255,6 +282,43 @@ mod tests {
         a.write_all(&[0, 0, 0, 2, 1])?;
         drop(a);
         assert!(read(&mut b, 2).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn signals_do_not_break_a_frame() -> Result<()> {
+        extern "C" fn ignore(_: libc::c_int) {}
+        // A handler without SA_RESTART, as many apps install, makes Linux
+        // fail a blocked socket read with EINTR.
+        // SAFETY: installs a handler that does nothing; SIGUSR1 is unused
+        // elsewhere in the tests.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+        let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let mut a = TcpStream::connect(l.local_addr()?)?;
+        let mut b = l.accept()?.0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            // SAFETY: pthread_self has no preconditions.
+            tx.send(unsafe { libc::pthread_self() }).unwrap();
+            read(&mut b, 16)
+        });
+        let thread = rx.recv()?;
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(30));
+            // SAFETY: the reader thread is alive until it receives a frame.
+            assert_eq!(unsafe { libc::pthread_kill(thread, libc::SIGUSR1) }, 0);
+        }
+        write(&mut a, b"ok", 16)?;
+        assert_eq!(reader.join().unwrap()?, b"ok");
         Ok(())
     }
 

@@ -31,8 +31,14 @@ run() {
 step "minimum Rust version $msrv"
 run "docker.io/library/rust:$msrv" "cargo check --locked --all-targets"
 step "macOS and Windows compile checks"
-run docker.io/library/rust:latest "
+run docker.io/library/rust:1.100 "
   rustup target add aarch64-apple-darwin x86_64-pc-windows-msvc >/dev/null
   cargo check --locked --target aarch64-apple-darwin
   cargo check --locked --target x86_64-pc-windows-msvc"
+if cargo audit --version >/dev/null 2>&1; then
+  step "dependency advisories"
+  cargo audit
+else
+  step "dependency advisories skipped (install with: cargo install cargo-audit)"
+fi
 step "all checks passed"

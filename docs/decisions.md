@@ -47,8 +47,10 @@ Rules both apps follow:
 - Identity is re-checked by the session around each frame and at batch
   boundaries; local policy is re-checked before every write, using the
   session's own tailnet and peer IDs.
-- Apps pass a fresh `discover()` result to each connection and rebuild the
-  listener if this device's Tailscale address changes.
+- Apps pass a recent `discover()` result to each connection, refreshed each
+  sync cycle or after a failed connection (not for every incoming
+  connection), and rebuild the listener if this device's Tailscale address
+  changes.
 - No status API for now. A read-only `status()` helper (where "Ready" means
   eligible only) will be added only when an app needs it and both apps
   agree. No new status files or device controllers.

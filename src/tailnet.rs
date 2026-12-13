@@ -37,7 +37,11 @@ pub struct Network {
 }
 
 /// Discover candidates only. Verify the actual socket peer before exchanging
-/// data. Persist the stable tailnet ID with the library across restarts.
+/// data. Pin the stable tailnet ID with [`Policy::pin`](crate::Policy::pin)
+/// so an account switch pauses sync instead of syncing with another tailnet.
+/// Each call runs `tailscale status` and one `tailscale whois`: a listener
+/// should refresh on a timer or after a failed connection, not for every
+/// incoming connection.
 pub fn discover() -> Result<Network> {
     discover_from(&Cli)
 }

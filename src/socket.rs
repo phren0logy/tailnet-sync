@@ -25,13 +25,17 @@ use crate::Network;
 /// Listen for sessions on this device's Tailscale address only.
 ///
 /// On Linux the listener is also bound to the interface that owns that
-/// address (normally `tailscale0`), so loopback and LAN traffic never reach
-/// it. `SO_REUSEADDR` lets a restarted app rebind while old connections are in
-/// `TIME_WAIT`; on Linux it never lets a second listener share a live port.
+/// address (normally `tailscale0`), so traffic arriving on a LAN or another
+/// VPN never reaches it. Linux still delivers same-machine connections;
+/// session verification rejects those. `SO_REUSEADDR` (Unix only) lets a
+/// restarted app rebind while old connections are in `TIME_WAIT`; on Linux it
+/// never lets a second listener share a live port. Windows is skipped
+/// because there the option would let another program share the port.
 /// Fails if no interface owns the address, for example in Tailscale's
 /// userspace-networking mode.
 pub fn listen(net: &Network, port: u16) -> Result<TcpListener> {
     let socket = pinned(net.me.ip)?;
+    #[cfg(unix)]
     socket.set_reuse_address(true)?;
     socket
         .bind(&SocketAddr::new(net.me.ip, port).into())

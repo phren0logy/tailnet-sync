@@ -11,13 +11,14 @@ namespace, storage (Automerge, SQLite, ...), merge and conflict rules, UI and
 scheduling. There are no extra keys and no pairing step: membership of the
 same tailnet, as reported by the local Tailscale daemon, is the credential.
 
-Status: pilot release `v0.1.0`, used by Dashtext and Heddly. Linux is the
-tested platform; macOS and Windows builds compile but are untested. Desktop
-only (see [docs/decisions.md](docs/decisions.md)). Not on crates.io; depend on
+Status: pilot release `v0.1.1`, used by Dashtext and Heddly. Linux only
+today: macOS and Windows builds compile, but cannot run, because they lack
+the coreutils `timeout` command the crate uses. Desktop only (see
+[docs/decisions.md](docs/decisions.md)). Not on crates.io; depend on
 a git tag:
 
 ```toml
-tailnet-sync = { git = "https://github.com/phren0logy/tailnet-sync", tag = "v0.1.0" }
+tailnet-sync = { git = "https://github.com/phren0logy/tailnet-sync", tag = "v0.1.1" }
 ```
 
 ## Model
@@ -93,7 +94,7 @@ fn main() -> anyhow::Result<()> {
 | `Policy` | `load`, `save`, `update`, `pin`, `allows`. Prefer `update` for writes; it locks `<path>.lock`. |
 | `listen(&Network, port) -> TcpListener` | Listener on the Tailscale address, interface-bound on Linux, `SO_REUSEADDR` for quick restarts (never a shared live port). |
 | `Session::connect` / `Session::accept` | Open a session. `app` is the protocol name, version and namespace, such as `"heddly/2"`; both ends must match exactly, so bump it when your wire format changes. |
-| `Session::send` / `receive` | One frame each, at most `MAX_FRAME` (2 MiB), 12 s deadline per frame. |
+| `Session::send` / `receive` | One frame each, at most `MAX_FRAME` (2 MiB), 12 s deadline per frame. The deadline includes waiting for the peer to start sending, so keep work between frames short; a full frame needs roughly 1.4 Mbit/s. |
 | `Session::peer`, `tailnet`, `check` | The verified peer, the pinned tailnet ID, and an explicit re-check. |
 
 Errors are `anyhow::Error`. Treat any error as the end of the session: drop
@@ -133,6 +134,9 @@ it, keep your own durable state, and retry later with a new session.
   daemon query is limited to about 4 seconds.
 - Each `Session::check` runs three short `tailscale` commands (status, plus
   `whois` for this device and the peer); `receive` checks twice.
+- Discovery runs `tailscale status` and one `whois`. A listener should
+  refresh its `Network` on a timer or after a failed connection, not for
+  every incoming connection, so unknown addresses stay cheap to refuse.
 - Interface binding is Linux-only and needs Linux 5.7 or later for
   unprivileged use. Other platforms bind only the address.
 
