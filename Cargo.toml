@@ -4,10 +4,20 @@
 name = "tailnet-sync"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
+description = "Tailscale-verified, policy-checked framed sessions between one person's devices"
+license = "MIT"
+repository = "https://github.com/phren0logy/tailnet-sync"
+readme = "README.md"
+keywords = ["tailscale", "sync", "tailnet"]
 publish = false
 
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

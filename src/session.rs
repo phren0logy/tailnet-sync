@@ -1,11 +1,15 @@
 //! A short-lived exchange over a Tailscale socket. Both endpoints consult their
 //! own daemon. A hello is a consistency check, never an identity credential.
+#[cfg(test)]
+use std::fs;
 use std::io::Read;
 use std::io::Write;
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -18,8 +22,14 @@ use serde::Serialize;
 use crate::Device;
 use crate::Network;
 use crate::Policy;
-use crate::verify;
+#[cfg(test)]
+use crate::socket;
+use crate::socket::dial;
+use crate::tailnet::Cli;
+use crate::tailnet::Daemon;
+use crate::tailnet::verify_from;
 
+/// Largest frame [`Session::send`] and [`Session::receive`] accept.
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(12);
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -81,17 +91,28 @@ fn read(stream: &mut TcpStream, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Discard the session after any error. The app owns retries and durable receipts.
+/// One authenticated, policy-checked exchange with one peer.
+///
+/// Both ends verify the socket's peer address with their own Tailscale
+/// daemon, check their own policy and compare a hello (app name, tailnet,
+/// node IDs). Every [`send`](Self::send) and [`receive`](Self::receive)
+/// repeats the daemon and policy checks, so an exclusion, a disabled policy,
+/// an account switch or a reassigned address ends the session at the next
+/// frame. Frames are opaque byte strings of at most [`MAX_FRAME`] bytes, each
+/// with its own 12 second deadline. Discard the session after any error; the
+/// app owns retries and durable receipts.
 pub struct Session {
     stream: TcpStream,
     network: Network,
     peer: Device,
     policy: PathBuf,
+    daemon: Arc<dyn Daemon>,
 }
 impl Session {
-    pub fn tailnet(&self) -> &str {
-        &self.network.tailnet
-    }
+    /// Connect to `peer`, a member of `net.peers`, from this device's
+    /// Tailscale address. `app` names the protocol and namespace, for example
+    /// `"omatags/1"`; both ends must use the same value. `path` is this app's
+    /// policy file.
     pub fn connect(
         net: &Network,
         peer: &Device,
@@ -103,24 +124,28 @@ impl Session {
             net.peers.contains(peer) && Policy::load(path)?.allows(&net.tailnet, &peer.id),
             "peer not allowed"
         );
-        let stream = TcpStream::connect_timeout(&SocketAddr::new(peer.ip, port), TIMEOUT)?;
-        Self::open(stream, net, Some(&peer.id), app, path)
+        let stream = dial(net, peer, port, TIMEOUT)?;
+        Self::open(stream, Arc::new(Cli), net, Some(&peer.id), app, path)
     }
+    /// Authenticate a connection from a listener, preferably one made by
+    /// [`listen`](crate::listen).
     pub fn accept(stream: TcpStream, net: &Network, app: &str, path: &Path) -> Result<Self> {
-        Self::open(stream, net, None, app, path)
+        Self::open(stream, Arc::new(Cli), net, None, app, path)
     }
     fn open(
         mut stream: TcpStream,
+        daemon: Arc<dyn Daemon>,
         net: &Network,
         expected: Option<&str>,
         app: &str,
         path: &Path,
     ) -> Result<Self> {
+        ensure!(!app.is_empty(), "missing app name");
         ensure!(
-            !app.is_empty() && stream.local_addr()?.ip() == net.me.ip,
+            stream.local_addr()?.ip() == net.me.ip,
             "wrong local endpoint"
         );
-        let peer = verify(net, stream.peer_addr()?.ip())?;
+        let peer = verify_from(daemon.as_ref(), net, stream.peer_addr()?.ip())?;
         ensure!(
             expected.is_none_or(|id| id == peer.id)
                 && Policy::load(path)?.allows(&net.tailnet, &peer.id),
@@ -139,14 +164,27 @@ impl Session {
             network: net.clone(),
             peer,
             policy: path.to_owned(),
+            daemon,
         })
     }
+    /// The verified peer.
     pub fn peer(&self) -> &Device {
         &self.peer
     }
+    /// The stable tailnet ID this session is pinned to.
+    pub fn tailnet(&self) -> &str {
+        &self.network.tailnet
+    }
+    /// Re-verify the peer with the daemon and reload the policy. Each call
+    /// runs `tailscale status` and two `tailscale whois` lookups.
     pub fn check(&self) -> Result<()> {
         ensure!(
-            verify(&self.network, self.stream.peer_addr()?.ip())?.id == self.peer.id,
+            verify_from(
+                self.daemon.as_ref(),
+                &self.network,
+                self.stream.peer_addr()?.ip()
+            )?
+            .id == self.peer.id,
             "peer changed"
         );
         ensure!(
@@ -155,10 +193,13 @@ impl Session {
         );
         Ok(())
     }
+    /// Check, then send one frame.
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
         self.check()?;
         write(&mut self.stream, data, MAX_FRAME)
     }
+    /// Check, receive one frame, then check again. A frame that arrives
+    /// after the peer was excluded is discarded with an error.
     pub fn receive(&mut self) -> Result<Vec<u8>> {
         self.check()?;
         let data = read(&mut self.stream, MAX_FRAME)?;
@@ -208,5 +249,359 @@ mod tests {
         drop(a);
         assert!(read(&mut b, 2).is_err());
         Ok(())
+    }
+
+    // Synthetic end-to-end sessions over loopback. Device "a" is 127.0.0.1
+    // and device "b" is 127.0.0.2; each side has its own fake daemon and
+    // policy file, as two real devices would.
+    mod loopback {
+        use std::collections::HashMap;
+        use std::net::IpAddr;
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        use serde_json::Value;
+        use serde_json::json;
+        use socket2::Domain;
+        use socket2::Socket;
+        use socket2::Type;
+
+        use super::super::*;
+        use crate::listen;
+        use crate::tailnet::discover_from;
+
+        const A: &str = "127.0.0.1";
+        const B: &str = "127.0.0.2";
+
+        struct Fake {
+            status: Mutex<Value>,
+            whois: Mutex<HashMap<IpAddr, Value>>,
+        }
+
+        impl Daemon for Fake {
+            fn status(&self) -> Result<Value> {
+                Ok(self.status.lock().unwrap().clone())
+            }
+            fn whois(&self, ip: IpAddr) -> Result<Value> {
+                let replies = self.whois.lock().unwrap();
+                replies.get(&ip).cloned().context("whois failed")
+            }
+        }
+
+        fn node(id: &str, ip: &str) -> Value {
+            json!({"ID":id, "DNSName":format!("{id}.example.ts.net."), "InNetworkMap":true,
+                   "TailscaleIPs":[ip], "Online":true})
+        }
+
+        fn whois(id: &str, ip: &str, local: bool) -> Value {
+            let mut node = json!({"StableID":id, "Name":format!("{id}.example.ts.net"),
+                                  "Addresses":[format!("{ip}/32")]});
+            if local {
+                node["StableTailnetID"] = json!("home");
+            }
+            json!({"Node":node})
+        }
+
+        struct Side {
+            daemon: Arc<Fake>,
+            net: Network,
+            policy: PathBuf,
+        }
+
+        impl Side {
+            fn new(dir: &Path, me: (&str, &str), peer: (&str, &str)) -> Result<Self> {
+                let daemon = Arc::new(Fake {
+                    status: Mutex::new(json!({
+                        "BackendState":"Running",
+                        "CurrentTailnet":{"StableID":"home", "MagicDNSSuffix":"example.ts.net"},
+                        "Self":node(me.0, me.1),
+                        "Peer":{"k":node(peer.0, peer.1)}
+                    })),
+                    whois: Mutex::new(HashMap::from([
+                        (me.1.parse()?, whois(me.0, me.1, true)),
+                        (peer.1.parse()?, whois(peer.0, peer.1, false)),
+                    ])),
+                });
+                let net = discover_from(daemon.as_ref())?;
+                let policy = dir.join(format!("{}.json", me.0));
+                Policy::update(&policy, |p| p.pin(&net.tailnet))?;
+                Ok(Self {
+                    daemon,
+                    net,
+                    policy,
+                })
+            }
+
+            fn exclude(&self, id: &str) -> Result<()> {
+                Policy::update(&self.policy, |p| {
+                    p.excluded.insert(id.into());
+                    Ok(())
+                })
+            }
+
+            fn accept(&self, listener: &TcpListener, app: &str) -> Result<Session> {
+                let stream = listener.accept()?.0;
+                Session::open(
+                    stream,
+                    self.daemon.clone(),
+                    &self.net,
+                    None,
+                    app,
+                    &self.policy,
+                )
+            }
+
+            fn connect(&self, port: u16, app: &str) -> Result<Session> {
+                let stream = connect_from(self.net.me.ip, (self.net.peers[0].ip, port))?;
+                let id = self.net.peers[0].id.clone();
+                Session::open(
+                    stream,
+                    self.daemon.clone(),
+                    &self.net,
+                    Some(&id),
+                    app,
+                    &self.policy,
+                )
+            }
+        }
+
+        // 127.0.0.2 routes over lo but is not an address lo owns, so the
+        // client socket is bound by hand instead of through dial().
+        fn connect_from(source: IpAddr, to: (IpAddr, u16)) -> Result<TcpStream> {
+            let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+            socket.bind(&SocketAddr::new(source, 0).into())?;
+            socket.connect(&SocketAddr::from(to).into())?;
+            Ok(socket.into())
+        }
+
+        fn pair() -> Result<(tempfile::TempDir, Side, Side, TcpListener)> {
+            let dir = tempfile::tempdir()?;
+            let a = Side::new(dir.path(), ("a", A), ("b", B))?;
+            let b = Side::new(dir.path(), ("b", B), ("a", A))?;
+            let listener = listen(&a.net, 0)?;
+            Ok((dir, a, b, listener))
+        }
+
+        fn open(
+            a: &Side,
+            b: &Side,
+            listener: &TcpListener,
+            apps: (&str, &str),
+        ) -> (Result<Session>, Result<Session>) {
+            let port = listener.local_addr().unwrap().port();
+            std::thread::scope(|s| {
+                let server = s.spawn(|| a.accept(listener, apps.0));
+                let client = b.connect(port, apps.1);
+                (server.join().unwrap(), client)
+            })
+        }
+
+        fn fails(result: Result<Session>, why: &str) {
+            let error = format!("{:#}", result.err().expect("expected an error"));
+            assert!(error.contains(why), "{error:?} does not mention {why:?}");
+        }
+
+        #[test]
+        fn exchange_frames_both_ways() -> Result<()> {
+            let (_dir, a, b, listener) = pair()?;
+            assert_eq!(socket::interface(a.net.me.ip)?, "lo");
+            let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
+            let (mut server, mut client) = (server?, client?);
+            assert_eq!(server.peer().id, "b");
+            assert_eq!(client.peer().id, "a");
+            assert_eq!(server.tailnet(), "home");
+            client.send(b"hello")?;
+            assert_eq!(server.receive()?, b"hello");
+            let big = vec![7; MAX_FRAME];
+            std::thread::scope(|s| {
+                let sender = s.spawn(|| server.send(&big));
+                assert_eq!(client.receive().unwrap(), big);
+                sender.join().unwrap()
+            })?;
+            assert!(client.send(&vec![0; MAX_FRAME + 1]).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn apps_keep_separate_namespaces() -> Result<()> {
+            let (_dir, a, b, listener) = pair()?;
+            let (server, client) = open(&a, &b, &listener, ("draft/1", "tags/1"));
+            fails(server, "mismatch");
+            fails(client, "mismatch");
+            Ok(())
+        }
+
+        #[test]
+        fn exclusion_while_connected_stops_both_directions() -> Result<()> {
+            let (_dir, a, b, listener) = pair()?;
+            let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
+            let (mut server, mut client) = (server?, client?);
+            client.send(b"before")?;
+            assert_eq!(server.receive()?, b"before");
+            a.exclude("b")?;
+            assert!(server.check().is_err());
+            assert!(server.send(b"x").is_err());
+            // The excluded side keeps nothing either: a frame already in
+            // flight is read and then discarded by the second check.
+            client.send(b"after")?;
+            assert!(server.receive().is_err());
+            // The peer's own policy is independent; it fails on transport.
+            Ok(())
+        }
+
+        #[test]
+        fn frame_in_flight_when_excluded_is_discarded() -> Result<()> {
+            let (_dir, a, b, listener) = pair()?;
+            let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
+            let (mut server, mut client) = (server?, client?);
+            std::thread::scope(|s| {
+                let waiting = s.spawn(|| server.receive());
+                std::thread::sleep(Duration::from_millis(200));
+                a.exclude("b").unwrap();
+                client.send(b"late").unwrap();
+                assert!(waiting.join().unwrap().is_err());
+            });
+            Ok(())
+        }
+
+        #[test]
+        fn disabled_or_unpinned_policy_refuses() -> Result<()> {
+            let (_dir, a, b, listener) = pair()?;
+            Policy::update(&a.policy, |p| {
+                p.enabled = false;
+                Ok(())
+            })?;
+            let (server, _client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
+            fails(server, "not allowed");
+            fs::remove_file(&b.policy)?;
+            assert!(!Policy::load(&b.policy)?.allows("home", "a"));
+            fails(
+                Session::connect(&b.net, &b.net.peers[0], 1, "draft/1", &b.policy),
+                "not allowed",
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn missing_or_changed_peer_identity_refuses() -> Result<()> {
+            let (_dir, a, b, listener) = pair()?;
+            let peer: IpAddr = B.parse()?;
+            a.daemon.whois.lock().unwrap().remove(&peer);
+            fails(
+                open(&a, &b, &listener, ("draft/1", "draft/1")).0,
+                "whois failed",
+            );
+            a.daemon
+                .whois
+                .lock()
+                .unwrap()
+                .insert(peer, whois("c", B, false));
+            fails(
+                open(&a, &b, &listener, ("draft/1", "draft/1")).0,
+                "identity changed",
+            );
+            let anonymous =
+                json!({"Node":{"Name":"b.example.ts.net", "Addresses":["127.0.0.2/32"]}});
+            a.daemon.whois.lock().unwrap().insert(peer, anonymous);
+            fails(
+                open(&a, &b, &listener, ("draft/1", "draft/1")).0,
+                "missing Tailscale StableID",
+            );
+            // The connecting side checks the listener the same way.
+            let (_dir, a, b, listener) = pair()?;
+            b.daemon.whois.lock().unwrap().remove(&A.parse()?);
+            fails(
+                open(&a, &b, &listener, ("draft/1", "draft/1")).1,
+                "whois failed",
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn peer_removed_or_readdressed_mid_session_stops_it() -> Result<()> {
+            let (_dir, a, b, listener) = pair()?;
+            let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
+            let (server, _client) = (server?, client?);
+            server.check()?;
+            a.daemon.status.lock().unwrap()["Peer"]["k"]["ID"] = json!("new-owner");
+            assert!(server.check().is_err());
+            a.daemon.status.lock().unwrap()["Peer"] = Value::Null;
+            assert!(server.check().is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn local_address_reuse_is_not_a_peer() -> Result<()> {
+            let (_dir, a, _b, listener) = pair()?;
+            let port = listener.local_addr()?.port();
+            // A local process using this device's own Tailscale address.
+            let me = a.net.me.clone();
+            std::thread::scope(|s| {
+                let server = s.spawn(|| a.accept(&listener, "draft/1"));
+                let _local = dial(&a.net, &me, port, TIMEOUT).unwrap();
+                fails(server.join().unwrap(), "unknown socket peer");
+            });
+            // Another loopback address that no daemon vouches for.
+            std::thread::scope(|s| {
+                let server = s.spawn(|| a.accept(&listener, "draft/1"));
+                let _local = connect_from("127.0.0.3".parse().unwrap(), (me.ip, port)).unwrap();
+                fails(server.join().unwrap(), "unknown socket peer");
+            });
+            Ok(())
+        }
+
+        #[test]
+        fn listener_on_another_address_is_the_wrong_endpoint() -> Result<()> {
+            let (_dir, a, b, _listener) = pair()?;
+            let other = TcpListener::bind("127.0.0.4:0")?;
+            let port = other.local_addr()?.port();
+            std::thread::scope(|s| {
+                let server = s.spawn(|| a.accept(&other, "draft/1"));
+                let _c = connect_from(b.net.me.ip, ("127.0.0.4".parse().unwrap(), port)).unwrap();
+                fails(server.join().unwrap(), "wrong local endpoint");
+            });
+            Ok(())
+        }
+
+        #[test]
+        fn listener_rebinds_after_restart_but_never_shares_a_live_port() -> Result<()> {
+            let (_dir, a, b, listener) = pair()?;
+            let port = listener.local_addr()?.port();
+            assert!(listen(&a.net, port).is_err());
+            let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
+            let (server, client) = (server?, client?);
+            // Closing the server end first leaves its side in TIME_WAIT.
+            drop(server);
+            std::thread::sleep(Duration::from_millis(50));
+            drop(client);
+            drop(listener);
+            let again = listen(&a.net, port)?;
+            assert_eq!(again.local_addr()?.port(), port);
+            assert!(listen(&a.net, port).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn interface_lookup_requires_an_owned_address() {
+            assert!(socket::interface("127.0.0.2".parse().unwrap()).is_err());
+            assert!(socket::interface("192.0.2.1".parse().unwrap()).is_err());
+        }
+
+        #[test]
+        fn sockets_are_bound_to_the_interface_that_owns_the_address() -> Result<()> {
+            // The kernel then routes only through that interface, so a
+            // connection to a peer address can never follow a LAN, a second
+            // VPN or CGNAT route that overlaps 100.64.0.0/10. (Linux still
+            // delivers same-host traffic to a bound listener; verification
+            // rejects it, see local_address_reuse_is_not_a_peer.)
+            let (_dir, a, _b, listener) = pair()?;
+            let lo = Some(b"lo".to_vec());
+            assert_eq!(Socket::from(listener.try_clone()?).device()?, lo);
+            let me = a.net.me.clone();
+            let stream = dial(&a.net, &me, listener.local_addr()?.port(), TIMEOUT)?;
+            assert_eq!(stream.local_addr()?.ip(), me.ip);
+            assert_eq!(Socket::from(stream).device()?, lo);
+            Ok(())
+        }
     }
 }

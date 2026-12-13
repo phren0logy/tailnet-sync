@@ -27,13 +27,40 @@ pub struct Network {
 /// Discover candidates only. Verify the actual socket peer before exchanging
 /// data. Persist the stable tailnet ID with the library across restarts.
 pub fn discover() -> Result<Network> {
-    discover_with(&cli(&["status", "--json"])?, whois)
+    discover_from(&Cli)
 }
 
 /// Call with the connected socket's peer_addr().ip() on both sides. Repeat
 /// discovery so an account switch, IP reassignment or removal stops the sync.
 pub fn verify(network: &Network, ip: IpAddr) -> Result<Device> {
-    verify_with(network, ip, &cli(&["status", "--json"])?, whois)
+    verify_from(&Cli, network, ip)
+}
+
+/// The source of identity facts. Production always uses [`Cli`]; tests
+/// substitute synthetic daemon replies.
+pub(crate) trait Daemon: Send + Sync {
+    fn status(&self) -> Result<Value>;
+    fn whois(&self, ip: IpAddr) -> Result<Value>;
+}
+
+pub(crate) struct Cli;
+
+impl Daemon for Cli {
+    fn status(&self) -> Result<Value> {
+        cli(&["status", "--json"])
+    }
+
+    fn whois(&self, ip: IpAddr) -> Result<Value> {
+        cli(&["whois", "--json", &ip.to_string()])
+    }
+}
+
+pub(crate) fn discover_from(daemon: &dyn Daemon) -> Result<Network> {
+    discover_with(&daemon.status()?, |ip| daemon.whois(ip))
+}
+
+pub(crate) fn verify_from(daemon: &dyn Daemon, network: &Network, ip: IpAddr) -> Result<Device> {
+    verify_with(network, ip, &daemon.status()?, |ip| daemon.whois(ip))
 }
 
 fn cli(args: &[&str]) -> Result<Value> {
@@ -44,10 +71,6 @@ fn cli(args: &[&str]) -> Result<Value> {
         .context("cannot run Tailscale with timeout")?;
     ensure!(result.status.success(), "Tailscale identity unavailable");
     serde_json::from_slice(&result.stdout).context("invalid Tailscale reply")
-}
-
-fn whois(ip: IpAddr) -> Result<Value> {
-    cli(&["whois", "--json", &ip.to_string()])
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {

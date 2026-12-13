@@ -76,6 +76,35 @@ impl Policy {
         Ok(())
     }
 
+    /// Load, change and save under an exclusive lock on `<path>.lock`.
+    ///
+    /// Use this for every write. Two processes doing their own load and
+    /// save can otherwise lose an update, for example a `last_sync` write
+    /// silently undoing an exclusion the user just added. Nothing is written
+    /// if `f` fails or leaves the policy unchanged. Readers need no lock.
+    pub fn update<T>(path: &Path, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let dir = path.parent().context("missing policy directory")?;
+        let name = path.file_name().context("missing policy file name")?;
+        fs::create_dir_all(dir)?;
+        let mut lock_name = name.to_owned();
+        lock_name.push(".lock");
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let lock = options
+            .open(dir.join(lock_name))
+            .context("open policy lock")?;
+        lock.lock().context("lock policy")?;
+        let before = Self::load(path)?;
+        let mut policy = before.clone();
+        let value = f(&mut policy)?;
+        if policy != before || fs::symlink_metadata(path).is_err() {
+            policy.save(path)?;
+        }
+        Ok(value)
+    }
+
     pub fn pin(&mut self, tailnet: &str) -> Result<()> {
         ensure!(self.enabled, "sync is disabled");
         ensure!(valid_name(tailnet), "invalid tailnet");
@@ -204,6 +233,57 @@ mod tests {
             fs::write(&path, json)?;
             assert!(Policy::load(&path).is_err(), "{json}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_updates_never_lose_an_exclusion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("app/policy.json");
+        Policy::update(&path, |p| p.pin("home"))?;
+        std::thread::scope(|s| {
+            for n in 0..16 {
+                let path = &path;
+                s.spawn(move || {
+                    Policy::update(path, |p| {
+                        let before = p.clone();
+                        std::thread::yield_now();
+                        p.excluded.insert(format!("device-{n}"));
+                        p.last_sync.insert(format!("peer-{n}"), n);
+                        assert_eq!(p.excluded.len(), before.excluded.len() + 1);
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let policy = Policy::load(&path)?;
+        assert_eq!(policy.excluded.len(), 16);
+        assert_eq!(policy.last_sync.len(), 16);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_or_empty_update_writes_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("policy.json");
+        assert!(
+            Policy::update(&path, |p| -> Result<()> {
+                p.enabled = false;
+                anyhow::bail!("stop")
+            })
+            .is_err()
+        );
+        assert!(!path.exists());
+        // A first run with no change still records the defaults.
+        assert_eq!(Policy::update(&path, |_| Ok(7))?, 7);
+        assert_eq!(Policy::load(&path)?, Policy::default());
+        let invalid = Policy::update(&path, |p| {
+            p.excluded.insert(" ".into());
+            Ok(())
+        });
+        assert!(invalid.is_err());
+        assert_eq!(Policy::load(&path)?, Policy::default());
         Ok(())
     }
 
