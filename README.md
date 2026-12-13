@@ -107,30 +107,14 @@ it, keep your own durable state, and retry later with a new session.
 - Interface binding is Linux-only and needs Linux 5.7 or later for
   unprivileged use. Other platforms bind only the address.
 
-## Prior art
+## Alternatives considered
 
-Surveyed on crates.io in December 2026 (lib.rs refused automated search):
-
-- [`truffle`](https://crates.io/crates/truffle) is the closest match: an
-  actively developed, well-tested MIT mesh library with WhoIs-verified
-  peers. It runs an embedded Tailscale node (a downloaded Go `tsnet` sidecar)
-  per app, so each app joins the tailnet as an extra device with its own
-  login, and identity belongs to that node rather than the real device. That
-  conflicts with "no extra keys or pairing" and per-device exclusions.
-- [`libtailscale`](https://crates.io/crates/libtailscale),
-  [`tsnet`](https://crates.io/crates/tsnet) and
-  [`tailscale-rs`](https://github.com/tailscale/tailscale-rs) embed a node
-  in the same way; none can vouch for peers of the system daemon.
-- [`tailscale-localapi`](https://docs.rs/tailscale-localapi),
-  [`tslocal`](https://docs.rs/tslocal), `tailscale-cli` and
-  `flashmind-tailscale` are daemon clients. None reads the stable tailnet ID
-  this crate pins to, and typed structs default missing fields to
-  `false`/`0`, which is unsafe for fail-closed membership checks.
-- [`iroh`](https://crates.io/crates/iroh) is robust but dials by its own
-  public keys, which would add the key exchange this crate avoids.
-- [`samod`](https://crates.io/crates/samod) (automerge-repo in Rust) is
-  app-level document sync, not a transport. An app could run its sync
-  messages over a `Session`.
+We reviewed existing libraries in December 2026, including Tailscale's own
+`tailscale-rs`, `truffle`, the daemon clients `tslocal` and
+`tailscale-localapi`, `iroh` and `samod`. None meets the requirements without
+extra keys, extra devices or weaker identity checks, so we are not using them
+for now. We will keep reviewing them. The reasons, and what would make us
+revisit each one, are in [docs/alternatives.md](docs/alternatives.md).
 
 ## Development
 
