@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.2 — 2026-12-13
+
+No API or eligibility changes.
+
+- The crate no longer runs the coreutils `timeout` command. It starts
+  `tailscale` directly, reads its output on a separate thread, and kills it
+  after 4 seconds. This removes an outside dependency on Linux and one of
+  the blockers for macOS and Windows (which still need the `tailscale`
+  command on the search path and have never been run).
+- Replies from `tailscale` are capped at 16 MiB.
+
 ## 0.1.1 — 2026-12-13
 
 Fixes from an outside review. No API changes.

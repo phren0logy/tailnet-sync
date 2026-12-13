@@ -12,8 +12,9 @@ scheduling. There are no extra keys and no pairing step: membership of the
 same tailnet, as reported by the local Tailscale daemon, is the credential.
 
 Status: pilot release `v0.1.1`, used by Dashtext and Heddly. Linux only
-today: macOS and Windows builds compile, but cannot run, because they lack
-the coreutils `timeout` command the crate uses. Desktop only (see
+today. macOS and Windows builds compile but have never run: they need the
+`tailscale` command on the search path (on macOS it lives inside the
+Tailscale app), and the interface binding is Linux-only. Desktop only (see
 [docs/decisions.md](docs/decisions.md)). Not on crates.io; depend on
 a git tag:
 
@@ -130,8 +131,9 @@ it, keep your own durable state, and retry later with a new session.
 
 ## Platform notes
 
-- Requires the `tailscale` CLI and the coreutils `timeout` command. Each
-  daemon query is limited to about 4 seconds.
+- Requires the `tailscale` command on the search path. Each daemon query is
+  limited to 4 seconds and a 16 MiB reply; the crate kills a command that
+  takes longer, with no external `timeout` command.
 - Each `Session::check` runs three short `tailscale` commands (status, plus
   `whois` for this device and the peer); `receive` checks twice.
 - Discovery runs `tailscale status` and one `whois`. A listener should

@@ -1,8 +1,13 @@
 //! The local Tailscale daemon is the identity authority. Request bodies, DNS
 //! lookups and client-supplied headers are never sources of peer identity.
 use std::collections::HashSet;
+use std::io::Read;
 use std::net::IpAddr;
 use std::process::Command;
+use std::process::Stdio;
+use std::sync::mpsc;
+use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -85,13 +90,58 @@ pub(crate) fn verify_from(daemon: &dyn Daemon, network: &Network, ip: IpAddr) ->
 }
 
 fn cli(args: &[&str]) -> Result<Value> {
-    let result = Command::new("timeout")
-        .args(["-k", "1s", "4s", "tailscale"])
+    let stdout = run("tailscale", args, DAEMON_LIMIT)?;
+    serde_json::from_slice(&stdout).context("invalid Tailscale reply")
+}
+
+/// How long one `tailscale` command may take before it is killed.
+const DAEMON_LIMIT: Duration = Duration::from_secs(4);
+/// The largest reply accepted from one command.
+const MAX_REPLY: u64 = 16 * 1024 * 1024;
+
+/// Run a command with a deadline, in-process, so no external `timeout`
+/// command is needed. Output is read on its own thread so a large reply
+/// cannot fill the pipe and stall the command. On timeout the command is
+/// killed and the call fails closed.
+fn run(program: &str, args: &[&str], limit: Duration) -> Result<Vec<u8>> {
+    let end = Instant::now() + limit;
+    let mut child = Command::new(program)
         .args(args)
-        .output()
-        .context("cannot run Tailscale with timeout")?;
-    ensure!(result.status.success(), "Tailscale identity unavailable");
-    serde_json::from_slice(&result.stdout).context("invalid Tailscale reply")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("cannot run {program}"))?;
+    let mut stdout = child.stdout.take().context("missing command output")?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = (&mut stdout)
+            .take(MAX_REPLY + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes);
+        let _ = tx.send(read);
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("{program} did not answer within {} s", limit.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let left = end
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(100));
+    let bytes = rx
+        .recv_timeout(left)
+        .context("command output did not finish")??;
+    ensure!(bytes.len() as u64 <= MAX_REPLY, "oversized {program} reply");
+    ensure!(status.success(), "Tailscale identity unavailable");
+    Ok(bytes)
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -424,6 +474,24 @@ mod tests {
         assert!(verify_with(&net, ip, &s, reply).is_err());
         s["Peer"] = Value::Null;
         assert!(verify_with(&net, ip, &s, reply).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commands_are_bounded_without_an_external_timeout() -> Result<()> {
+        let limit = Duration::from_millis(300);
+        // A reply larger than a pipe buffer must not stall the command.
+        let big = run("head", &["-c", "1000000", "/dev/zero"], limit)?;
+        assert_eq!(big.len(), 1_000_000);
+        // A hung command is killed at the deadline.
+        let started = Instant::now();
+        let error = run("sleep", &["10"], limit).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "{error:#}");
+        assert!(format!("{error:#}").contains("did not answer"));
+        // Failure and a missing program both fail closed.
+        assert!(run("false", &[], limit).is_err());
+        assert!(run("tailnet-sync-no-such-program", &[], limit).is_err());
         Ok(())
     }
 
