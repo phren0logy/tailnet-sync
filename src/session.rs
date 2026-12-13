@@ -23,7 +23,7 @@ use serde::Serialize;
 use crate::Device;
 use crate::Network;
 use crate::Policy;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use crate::socket;
 use crate::socket::dial;
 use crate::tailnet::Cli;
@@ -343,6 +343,10 @@ mod tests {
 
         const A: &str = "127.0.0.1";
         const B: &str = "127.0.0.2";
+        #[cfg(target_os = "linux")]
+        const LOOPBACK: &str = "lo";
+        #[cfg(target_os = "macos")]
+        const LOOPBACK: &str = "lo0";
 
         struct Fake {
             status: Mutex<Value>,
@@ -501,8 +505,8 @@ mod tests {
             let Some((_dir, a, b, listener)) = pair()? else {
                 return Ok(());
             };
-            #[cfg(target_os = "linux")]
-            assert_eq!(socket::interface(a.net.me.ip)?, "lo");
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            assert_eq!(socket::interface(a.net.me.ip)?, LOOPBACK);
             let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
             let (mut server, mut client) = (server?, client?);
             assert_eq!(server.peer().id, "b");
@@ -698,30 +702,48 @@ mod tests {
             Ok(())
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn interface_lookup_requires_an_owned_address() {
+            // Linux routes all of 127.0.0.0/8 over lo without owning it;
+            // macOS owns 127.0.0.2 once it is aliased for these tests.
+            #[cfg(target_os = "linux")]
             assert!(socket::interface("127.0.0.2".parse().unwrap()).is_err());
             assert!(socket::interface("192.0.2.1".parse().unwrap()).is_err());
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn sockets_are_bound_to_the_interface_that_owns_the_address() -> Result<()> {
             // The kernel then routes only through that interface, so a
             // connection to a peer address can never follow a LAN, a second
-            // VPN or CGNAT route that overlaps 100.64.0.0/10. (Linux still
-            // delivers same-host traffic to a bound listener; verification
-            // rejects it, see local_address_reuse_is_not_a_peer.)
-            let Some((_dir, a, _b, listener)) = pair()? else {
-                return Ok(());
+            // VPN or CGNAT route that overlaps 100.64.0.0/10. (Same-host
+            // traffic still reaches a bound listener; verification rejects
+            // it, see local_address_reuse_is_not_a_peer.) Needs only
+            // 127.0.0.1, so it runs on a stock Mac too.
+            let me = Device {
+                id: "a".into(),
+                name: "a".into(),
+                ip: A.parse()?,
+                online: true,
             };
-            let lo = Some(b"lo".to_vec());
-            assert_eq!(Socket::from(listener.try_clone()?).device()?, lo);
-            let me = a.net.me.clone();
-            let stream = dial(&a.net, &me, listener.local_addr()?.port(), TIMEOUT)?;
+            let net = Network {
+                me: me.clone(),
+                peers: Vec::new(),
+                tailnet: "home".into(),
+            };
+            let listener = listen(&net, 0)?;
+            let stream = dial(&net, &me, listener.local_addr()?.port(), TIMEOUT)?;
             assert_eq!(stream.local_addr()?.ip(), me.ip);
-            assert_eq!(Socket::from(stream).device()?, lo);
+            let (listener, stream) = (Socket::from(listener), Socket::from(stream));
+            #[cfg(target_os = "linux")]
+            for socket in [&listener, &stream] {
+                assert_eq!(socket.device()?, Some(LOOPBACK.as_bytes().to_vec()));
+            }
+            #[cfg(target_os = "macos")]
+            for socket in [&listener, &stream] {
+                assert_eq!(socket.device_index_v4()?, Some(socket::index(LOOPBACK)?));
+            }
             Ok(())
         }
     }

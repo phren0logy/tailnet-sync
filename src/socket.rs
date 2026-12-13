@@ -1,11 +1,12 @@
-//! Sockets pinned to this device's Tailscale address and, on Linux, to the
-//! network interface that owns it.
+//! Sockets pinned to this device's Tailscale address and, on Linux and
+//! macOS, to the network interface that owns it.
 //!
-//! Linux accepts a packet for a local address on any interface ("weak host"
-//! model). Tailscale's own firewall rules normally drop spoofed 100.64.0.0/10
-//! traffic that did not arrive on its interface, but those rules can be
-//! disabled. Binding the socket to the interface keeps that guarantee inside
-//! the crate.
+//! Both systems accept a packet for a local address on any interface ("weak
+//! host" model), and a LAN or another VPN can use addresses that overlap
+//! 100.64.0.0/10. Tailscale's own routes and firewall rules normally keep
+//! that traffic apart, but they can be changed or disabled. Binding the
+//! socket to the interface keeps that guarantee inside the crate: Linux uses
+//! `SO_BINDTODEVICE`, macOS `IP_BOUND_IF`. Windows binds only the address.
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::net::TcpListener;
@@ -24,9 +25,9 @@ use crate::Network;
 
 /// Listen for sessions on this device's Tailscale address only.
 ///
-/// On Linux the listener is also bound to the interface that owns that
-/// address (normally `tailscale0`), so traffic arriving on a LAN or another
-/// VPN never reaches it. Linux still delivers same-machine connections;
+/// On Linux and macOS the listener is also bound to the interface that owns
+/// that address (`tailscale0` or a `utun` device), so traffic arriving on a
+/// LAN or another VPN never reaches it. Linux still delivers same-machine connections;
 /// session verification rejects those. `SO_REUSEADDR` (Unix only) lets a
 /// restarted app rebind while old connections are in `TIME_WAIT`; on Linux it
 /// never lets a second listener share a live port. Windows is skipped
@@ -44,7 +45,8 @@ pub fn listen(net: &Network, port: u16) -> Result<TcpListener> {
     Ok(socket.into())
 }
 
-/// Connect from this device's Tailscale address (and interface, on Linux).
+/// Connect from this device's Tailscale address (and interface, on Linux and
+/// macOS).
 pub(crate) fn dial(
     net: &Network,
     peer: &Device,
@@ -72,11 +74,28 @@ fn pinned(ip: IpAddr) -> Result<Socket> {
             .bind_device(Some(name.as_bytes()))
             .with_context(|| format!("bind to interface {name}"))?;
     }
+    #[cfg(target_os = "macos")]
+    {
+        let name = interface(ip)?;
+        let index = index(&name)?;
+        socket
+            .bind_device_by_index_v4(Some(index))
+            .with_context(|| format!("bind to interface {name}"))?;
+    }
     Ok(socket)
 }
 
+/// The kernel's index for the interface `name`.
+#[cfg(target_os = "macos")]
+pub(crate) fn index(name: &str) -> Result<std::num::NonZeroU32> {
+    let c = std::ffi::CString::new(name)?;
+    // SAFETY: c is a valid NUL-terminated string for the duration of the call.
+    let index = unsafe { libc::if_nametoindex(c.as_ptr()) };
+    std::num::NonZeroU32::new(index).with_context(|| format!("no interface named {name}"))
+}
+
 /// The one interface that carries `ip`. Ambiguity is an error.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn interface(ip: IpAddr) -> Result<String> {
     use std::ffi::CStr;
     use std::net::Ipv4Addr;

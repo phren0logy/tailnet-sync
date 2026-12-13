@@ -92,7 +92,7 @@ fn main() -> anyhow::Result<()> {
 | `verify(&Network, IpAddr) -> Device` | Re-run discovery and `whois` for a socket's peer address. Sessions call this for you. |
 | `Device { id, name, ip, online }` | `id` is Tailscale's stable node ID; use it for exclusions and receipts (it changes if the device logs out and back in). `name` is the MagicDNS host label, for display only. |
 | `Policy` | `load`, `save`, `update`, `pin`, `allows`. Prefer `update` for writes; it locks `<path>.lock`. |
-| `listen(&Network, port) -> TcpListener` | Listener on the Tailscale address, interface-bound on Linux, `SO_REUSEADDR` for quick restarts (never a shared live port). |
+| `listen(&Network, port) -> TcpListener` | Listener on the Tailscale address, interface-bound on Linux and macOS, `SO_REUSEADDR` for quick restarts (never a shared live port). |
 | `Session::connect` / `Session::accept` | Open a session. `app` is the protocol name, version and namespace, such as `"heddly/2"`; both ends must match exactly, so bump it when your wire format changes. |
 | `Session::send` / `receive` | One frame each, at most `MAX_FRAME` (2 MiB), 12 s deadline per frame. The deadline includes waiting for the peer to start sending, so keep work between frames short; a full frame needs roughly 1.4 Mbit/s. |
 | `Session::peer`, `tailnet`, `check` | The verified peer, the pinned tailnet ID, and an explicit re-check. |
@@ -112,7 +112,7 @@ it, keep your own durable state, and retry later with a new session.
   (or rejoins as a new node), Tailscale gives it a new ID and it becomes
   eligible again. Turning sync off is the reliable way to stop all sync.
 - **Use `listen`.** `Session::accept` also works with a listener the app
-  built itself, but then the Linux interface binding is missing.
+  built itself, but then the interface binding is missing.
 - **Use `Policy::update` for writes.** `Policy::save` is kept for
   compatibility; it does not lock.
 - **Sessions have per-frame limits, not a total time limit.** Apps decide
@@ -159,8 +159,10 @@ it, keep your own durable state, and retry later with a new session.
 - Discovery runs `tailscale status` and one `whois`. A listener should
   refresh its `Network` on a timer or after a failed connection, not for
   every incoming connection, so unknown addresses stay cheap to refuse.
-- Interface binding is Linux-only and needs Linux 5.7 or later for
-  unprivileged use. Other platforms bind only the address.
+- Interface binding: Linux uses `SO_BINDTODEVICE` (Linux 5.7 or later for
+  unprivileged use) and macOS `IP_BOUND_IF`, both on the interface that
+  owns the Tailscale address. Windows binds only the address; Tailscale's
+  per-peer routes normally keep its traffic on the Tailscale adapter.
 
 ## Alternatives considered
 
