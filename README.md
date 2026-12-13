@@ -11,10 +11,9 @@ namespace, storage (Automerge, SQLite, ...), merge and conflict rules, UI and
 scheduling. There are no extra keys and no pairing step: membership of the
 same tailnet, as reported by the local Tailscale daemon, is the credential.
 
-Status: pilot release `v0.1.2`, used by Dashtext and Heddly. Linux only
-today. macOS and Windows builds compile but have never run: they need the
-`tailscale` command on the search path (on macOS it lives inside the
-Tailscale app), and the interface binding is Linux-only. Desktop only (see
+Status: pilot release `v0.1.2`, used by Dashtext and Heddly. Tested on
+Linux, macOS and Windows (see [Platform notes](#platform-notes)); macOS and
+Windows support is on `main` and not yet tagged. Desktop only (see
 [docs/decisions.md](docs/decisions.md)). Not on crates.io; depend on
 a git tag:
 
@@ -131,7 +130,26 @@ it, keep your own durable state, and retry later with a new session.
 
 ## Platform notes
 
-- Requires the `tailscale` command on the search path. Each daemon query is
+- Tested platforms. Linux runs the full suite. On macOS the build,
+  the tests and a real exchange with a Linux peer pass, with the Mac
+  connecting. Ten synthetic session tests skip there because macOS answers
+  only on 127.0.0.1; add aliases with
+  `sudo ifconfig lo0 alias 127.0.0.N up` (N = 2, 3, 4) to run them. On
+  Windows a real exchange with a Linux peer passes, and the full suite
+  passes on the GNU toolchain.
+- Finds the `tailscale` command on the search path, then in the standard
+  install locations: the Mac app bundle
+  (`/Applications/Tailscale.app/Contents/MacOS/Tailscale`), Homebrew, and
+  `%ProgramFiles%\Tailscale` on Windows. Apps started from Finder or the
+  Start menu often have a short search path. On Windows it runs without a
+  console window.
+- On Windows, a policy save retries for up to 2 seconds while another
+  process has the file open, because Windows refuses to replace an open
+  file.
+- An OS firewall can block or prompt for the listening side. This was not
+  an issue on the tested Mac (firewall off); signed apps are allowed by
+  default when it is on.
+- Each daemon query is
   limited to 4 seconds and a 16 MiB reply; the crate kills a command that
   takes longer, with no external `timeout` command.
 - Each `Session::check` runs three short `tailscale` commands (status, plus

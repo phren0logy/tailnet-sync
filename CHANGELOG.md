@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+No API or eligibility changes.
+
+- macOS and Windows tested: build, tests and a real exchange with a Linux
+  peer on each (Windows tests on the GNU toolchain so far).
+- The `tailscale` command is also found in the Mac app bundle, Homebrew and
+  `%ProgramFiles%\Tailscale`, not just on the search path.
+- Windows: no console window when running `tailscale`; policy saves retry
+  while another process has the file open.
+- Linux-only tests are gated, and loopback session tests skip instead of
+  hanging where 127.0.0.2–4 are unavailable (stock macOS).
+- `examples/exchange.rs`: a two-device smoke test.
+
 ## 0.1.2 — 2026-12-13
 
 No API or eligibility changes.
