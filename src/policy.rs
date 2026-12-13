@@ -71,6 +71,8 @@ impl Policy {
         file.as_file().sync_all()?;
         file.persist(path)
             .with_context(|| format!("replace {}", path.display()))?;
+        #[cfg(unix)]
+        fs::File::open(dir)?.sync_all()?;
         Ok(())
     }
 

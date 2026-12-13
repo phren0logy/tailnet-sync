@@ -89,6 +89,9 @@ pub struct Session {
     policy: PathBuf,
 }
 impl Session {
+    pub fn tailnet(&self) -> &str {
+        &self.network.tailnet
+    }
     pub fn connect(
         net: &Network,
         peer: &Device,
