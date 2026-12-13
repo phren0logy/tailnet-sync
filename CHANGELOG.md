@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Documentation only: product decisions (`docs/decisions.md`), alternatives
+Documentation only: product decisions and the ownership split (`docs/decisions.md`), alternatives
 considered (`docs/alternatives.md`), API docs for every public item, local
 checks (`scripts/check.sh`) in place of hosted CI.
 
