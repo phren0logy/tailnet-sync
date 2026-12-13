@@ -60,6 +60,8 @@ impl Policy {
         Ok(policy)
     }
 
+    /// Write atomically without locking. Prefer [`Policy::update`]: a save
+    /// based on an earlier load can undo an exclusion made in between.
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
         let dir = path.parent().context("missing policy directory")?;

@@ -60,6 +60,11 @@ pub(crate) fn discover_from(daemon: &dyn Daemon) -> Result<Network> {
 }
 
 pub(crate) fn verify_from(daemon: &dyn Daemon, network: &Network, ip: IpAddr) -> Result<Device> {
+    // Refuse unknown addresses before spending daemon calls on them.
+    ensure!(
+        network.peers.iter().any(|p| p.ip == ip),
+        "unknown socket peer"
+    );
     verify_with(network, ip, &daemon.status()?, |ip| daemon.whois(ip))
 }
 
@@ -100,10 +105,16 @@ fn label(name: &str, suffix: &str) -> Result<String> {
     Ok(host.to_owned())
 }
 
+// Tailscale omits false and zero fields, so absence must mean "unset" here.
+// These flags are not enough on their own: a node shared in from another
+// tailnet can carry none of them. The owner check in `device` and
+// `check_identity` is what keeps other people's devices out.
 fn eligible(node: &Value) -> bool {
     let unset = |v: &Value| v.is_null() || v == false;
     let zero = |v: &Value| v.is_null() || v == 0;
-    unset(&node["Expired"])
+    let untagged = node["Tags"].is_null() || node["Tags"].as_array().is_some_and(Vec::is_empty);
+    untagged
+        && unset(&node["Expired"])
         && unset(&node["ShareeNode"])
         && unset(&node["Hostinfo"]["ShareeNode"])
         && unset(&node["IsSharedIn"])
@@ -111,10 +122,23 @@ fn eligible(node: &Value) -> bool {
         && zero(&node["Sharer"])
 }
 
-fn device(entry: &Value, suffix: &str) -> Result<Device> {
+/// The user who owns this device. Peers must have the same owner. Tagged
+/// devices share a pseudo-user, so they are rejected by `eligible` instead.
+fn owner(status: &Value) -> Result<u64> {
+    status["Self"]["UserID"]
+        .as_u64()
+        .filter(|id| *id != 0)
+        .context("missing Tailscale UserID")
+}
+
+fn device(entry: &Value, suffix: &str, owner: u64) -> Result<Device> {
     ensure!(
         entry["InNetworkMap"] == true && eligible(entry),
         "ineligible device"
+    );
+    ensure!(
+        entry["UserID"].as_u64() == Some(owner),
+        "another user's device"
     );
     let mut addresses = entry["TailscaleIPs"]
         .as_array()
@@ -137,12 +161,22 @@ fn check_identity(
     device: &Device,
     tailnet: &str,
     suffix: &str,
+    owner: u64,
     local: bool,
 ) -> Result<()> {
     let node = &reply["Node"];
+    // The daemon reports MachineAuthorized for this device but omits it in
+    // peer whois replies (checked on a live tailnet, 2026-12-13). Tailscale's
+    // coordination server leaves unauthorized peers out of the network map.
+    let authorized = if local {
+        node["MachineAuthorized"] == true
+    } else {
+        node["MachineAuthorized"] != false
+    };
+    ensure!(eligible(node) && authorized, "device ineligible");
     ensure!(
-        eligible(node) && node["MachineAuthorized"] != false,
-        "device ineligible"
+        node["User"].as_u64() == Some(owner),
+        "another user's device"
     );
     ensure!(
         field(node, "StableID")? == device.id,
@@ -184,8 +218,9 @@ fn discover_with(status: &Value, lookup: impl Fn(IpAddr) -> Result<Value>) -> Re
     ensure!(status["BackendState"] == "Running", "Tailscale is offline");
     let tailnet = field(&status["CurrentTailnet"], "StableID")?.to_owned();
     let suffix = suffix(status)?;
-    let me = device(&status["Self"], &suffix)?;
-    check_identity(&lookup(me.ip)?, &me, &tailnet, &suffix, true)?;
+    let owner = owner(status)?;
+    let me = device(&status["Self"], &suffix, owner)?;
+    check_identity(&lookup(me.ip)?, &me, &tailnet, &suffix, owner, true)?;
     let mut ids = HashSet::from([me.id.clone()]);
     let mut ips = HashSet::from([me.ip]);
     let mut peers = Vec::new();
@@ -195,8 +230,9 @@ fn discover_with(status: &Value, lookup: impl Fn(IpAddr) -> Result<Value>) -> Re
             .context("invalid peers")?
             .values()
         {
-            // Tailscale also lists shared machines and stale cached peers.
-            let Ok(peer) = device(entry, &suffix) else {
+            // Tailscale also lists other users' and shared machines, and
+            // stale cached peers.
+            let Ok(peer) = device(entry, &suffix, owner) else {
                 continue;
             };
             ensure!(
@@ -231,7 +267,14 @@ fn verify_with(
         .into_iter()
         .find(|p| p.ip == ip && p.id == before.id)
         .context("socket peer changed")?;
-    check_identity(&lookup(ip)?, &peer, &now.tailnet, &suffix(status)?, false)?;
+    check_identity(
+        &lookup(ip)?,
+        &peer,
+        &now.tailnet,
+        &suffix(status)?,
+        owner(status)?,
+        false,
+    )?;
     Ok(peer)
 }
 
@@ -245,9 +288,9 @@ mod tests {
         json!({
             "BackendState":"Running",
             "CurrentTailnet":{"StableID":"home", "MagicDNSSuffix":"Example.ts.net"},
-            "Self":{"ID":"a", "DNSName":"A.example.ts.net.", "InNetworkMap":true,
+            "Self":{"ID":"a", "DNSName":"A.example.ts.net.", "InNetworkMap":true, "UserID":7,
                     "TailscaleIPs":["100.64.1.1"], "Online":true},
-            "Peer":{"key":{"ID":"b", "DNSName":"B.example.ts.net.", "InNetworkMap":true,
+            "Peer":{"key":{"ID":"b", "DNSName":"B.example.ts.net.", "InNetworkMap":true, "UserID":7,
                            "TailscaleIPs":["fd7a:115c:a1e0::1","100.64.1.2"], "Online":true}}
         })
     }
@@ -255,9 +298,10 @@ mod tests {
     fn reply(ip: IpAddr) -> Result<Value> {
         match ip.to_string().as_str() {
             "100.64.1.1" => Ok(json!({"Node":{"StableID":"a", "StableTailnetID":"home",
+                "User":7, "MachineAuthorized":true,
                 "Name":"a.example.ts.net", "Addresses":["100.64.1.1/32"]}})),
             "100.64.1.2" => Ok(json!({"Node":{"StableID":"b", "Name":"b.EXAMPLE.ts.net",
-                "Addresses":["100.64.1.2/32"]}})),
+                "User":7, "Addresses":["100.64.1.2/32"]}})),
             _ => anyhow::bail!("unexpected address"),
         }
     }
@@ -285,6 +329,12 @@ mod tests {
             ("DNSName", json!("b.other.example.ts.net")),
             ("DNSName", Value::Null),
             ("ID", Value::Null),
+            // A device shared in from another tailnet can carry no sharing
+            // flags at all and still use this tailnet's suffix. Only its
+            // owner gives it away.
+            ("UserID", json!(8)),
+            ("UserID", Value::Null),
+            ("Tags", json!(["tag:server"])),
         ] {
             let mut s = status();
             s["Peer"]["key"][key] = value;
@@ -307,6 +357,10 @@ mod tests {
             ("Name", json!("b.other.ts.net")),
             ("Addresses", json!(["100.64.1.2/24"])),
             ("Addresses", Value::Null),
+            ("User", json!(8)),
+            ("User", Value::Null),
+            ("MachineAuthorized", json!(false)),
+            ("Tags", json!(["tag:server"])),
         ] {
             let changed = |addr| {
                 let mut response = reply(addr)?;
@@ -330,7 +384,7 @@ mod tests {
         ] {
             let mut s = status();
             s["Peer"]["other"] = json!({"ID":id, "DNSName":"c.example.ts.net",
-                 "TailscaleIPs":[address], "InNetworkMap":true});
+                 "TailscaleIPs":[address], "InNetworkMap":true, "UserID":7});
             assert!(discover_with(&s, reply).is_err());
         }
     }
@@ -359,6 +413,16 @@ mod tests {
 
     #[test]
     fn missing_self_identity_and_offline_daemon_fail_closed() {
+        for (key, value) in [("MachineAuthorized", Value::Null), ("User", json!(8))] {
+            let changed = |addr: IpAddr| {
+                let mut response = reply(addr)?;
+                if addr.to_string() == "100.64.1.1" {
+                    response["Node"][key] = value.clone();
+                }
+                Ok(response)
+            };
+            assert!(discover_with(&status(), changed).is_err(), "{key}");
+        }
         assert!(
             discover_with(&status(), |addr| {
                 let mut response = reply(addr)?;
@@ -369,6 +433,12 @@ mod tests {
         );
         let mut s = status();
         s["Self"]["DNSName"] = json!("a.elsewhere.ts.net");
+        assert!(discover_with(&s, reply).is_err());
+        let mut s = status();
+        s["Self"]["UserID"] = Value::Null;
+        assert!(discover_with(&s, reply).is_err());
+        let mut s = status();
+        s["Self"]["UserID"] = json!(0);
         assert!(discover_with(&s, reply).is_err());
         let mut s = status();
         s["BackendState"] = json!("Stopped");

@@ -31,6 +31,7 @@ use crate::tailnet::verify_from;
 
 /// Largest frame [`Session::send`] and [`Session::receive`] accept.
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
+const CHUNK: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(12);
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -86,8 +87,14 @@ fn read(stream: &mut TcpStream, limit: usize) -> Result<Vec<u8>> {
     fill(&mut size)?;
     let len = u32::from_be_bytes(size) as usize;
     ensure!(len <= limit, "oversized frame");
-    let mut bytes = vec![0; len];
-    fill(&mut bytes)?;
+    // Grow with the data actually received, so a length prefix alone
+    // cannot make us hold MAX_FRAME bytes for the whole deadline.
+    let mut bytes = Vec::new();
+    while bytes.len() < len {
+        let start = bytes.len();
+        bytes.resize(len.min(start + CHUNK), 0);
+        fill(&mut bytes[start..])?;
+    }
     Ok(bytes)
 }
 
@@ -290,14 +297,17 @@ mod tests {
 
         fn node(id: &str, ip: &str) -> Value {
             json!({"ID":id, "DNSName":format!("{id}.example.ts.net."), "InNetworkMap":true,
-                   "TailscaleIPs":[ip], "Online":true})
+                   "TailscaleIPs":[ip], "Online":true, "UserID":7})
         }
 
         fn whois(id: &str, ip: &str, local: bool) -> Value {
-            let mut node = json!({"StableID":id, "Name":format!("{id}.example.ts.net"),
+            let mut node = json!({"StableID":id, "Name":format!("{id}.example.ts.net"), "User":7,
                                   "Addresses":[format!("{ip}/32")]});
+            // Like the real daemon: only this device's reply carries the
+            // tailnet ID and MachineAuthorized.
             if local {
                 node["StableTailnetID"] = json!("home");
+                node["MachineAuthorized"] = json!(true);
             }
             json!({"Node":node})
         }
@@ -500,8 +510,7 @@ mod tests {
                 open(&a, &b, &listener, ("draft/1", "draft/1")).0,
                 "identity changed",
             );
-            let anonymous =
-                json!({"Node":{"Name":"b.example.ts.net", "Addresses":["127.0.0.2/32"]}});
+            let anonymous = json!({"Node":{"Name":"b.example.ts.net", "User":7, "MachineAuthorized":true, "Addresses":["127.0.0.2/32"]}});
             a.daemon.whois.lock().unwrap().insert(peer, anonymous);
             fails(
                 open(&a, &b, &listener, ("draft/1", "draft/1")).0,
