@@ -118,7 +118,7 @@ pub struct Session {
 impl Session {
     /// Connect to `peer`, a member of `net.peers`, from this device's
     /// Tailscale address. `app` names the protocol and namespace, for example
-    /// `"omatags/1"`; both ends must use the same value. `path` is this app's
+    /// `"heddly/1"`; both ends must use the same value. `path` is this app's
     /// policy file.
     pub fn connect(
         net: &Network,

@@ -23,7 +23,7 @@ situation they describe changes.
   push and tag. Blacksmith only serves GitHub organizations.
 - **No adopted libraries for now.** See [alternatives.md](alternatives.md).
 
-## Ownership (agreed with Dashtext and Omatags, 2026-12-13)
+## Ownership (agreed with Dashtext and Heddly, 2026-12-13)
 
 Sync is automatic between all eligible devices running a compatible app, with
 no pairing and no device-management screens. Existing per-app opt-outs stay.

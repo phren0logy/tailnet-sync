@@ -11,7 +11,7 @@ namespace, storage (Automerge, SQLite, ...), merge and conflict rules, UI and
 scheduling. There are no extra keys and no pairing step: membership of the
 same tailnet, as reported by the local Tailscale daemon, is the credential.
 
-Status: pilot release `v0.1.0`, used by Dashtext and Omatags. Linux is the
+Status: pilot release `v0.1.0`, used by Dashtext and Heddly. Linux is the
 tested platform; macOS and Windows builds compile but are untested. Desktop
 only (see [docs/decisions.md](docs/decisions.md)). Not on crates.io; depend on
 a git tag:
@@ -92,7 +92,7 @@ fn main() -> anyhow::Result<()> {
 | `Device { id, name, ip, online }` | `id` is Tailscale's stable node ID; use it for exclusions and receipts (it changes if the device logs out and back in). `name` is the MagicDNS host label, for display only. |
 | `Policy` | `load`, `save`, `update`, `pin`, `allows`. Prefer `update` for writes; it locks `<path>.lock`. |
 | `listen(&Network, port) -> TcpListener` | Listener on the Tailscale address, interface-bound on Linux, `SO_REUSEADDR` for quick restarts (never a shared live port). |
-| `Session::connect` / `Session::accept` | Open a session. `app` is the protocol name, version and namespace, such as `"omatags/2"`; both ends must match exactly, so bump it when your wire format changes. |
+| `Session::connect` / `Session::accept` | Open a session. `app` is the protocol name, version and namespace, such as `"heddly/2"`; both ends must match exactly, so bump it when your wire format changes. |
 | `Session::send` / `receive` | One frame each, at most `MAX_FRAME` (2 MiB), 12 s deadline per frame. |
 | `Session::peer`, `tailnet`, `check` | The verified peer, the pinned tailnet ID, and an explicit re-check. |
 
