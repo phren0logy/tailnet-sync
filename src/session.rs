@@ -448,12 +448,33 @@ mod tests {
             Ok(socket.into())
         }
 
-        fn pair() -> Result<(tempfile::TempDir, Side, Side, TcpListener)> {
+        /// Linux and Windows answer on all of 127.0.0.0/8. macOS owns only
+        /// 127.0.0.1 unless aliases are added, and without them these tests
+        /// would wait forever for a connection that cannot be made.
+        fn aliases() -> bool {
+            let ok = ["127.0.0.2:0", "127.0.0.3:0", "127.0.0.4:0"]
+                .iter()
+                .all(|a| TcpListener::bind(a).is_ok());
+            if !ok {
+                eprintln!(
+                    "skipped: needs loopback aliases, for example on macOS: \
+                     for n in 2 3 4; do sudo ifconfig lo0 alias 127.0.0.$n up; done"
+                );
+            }
+            ok
+        }
+
+        type Pair = (tempfile::TempDir, Side, Side, TcpListener);
+
+        fn pair() -> Result<Option<Pair>> {
+            if !aliases() {
+                return Ok(None);
+            }
             let dir = tempfile::tempdir()?;
             let a = Side::new(dir.path(), ("a", A), ("b", B))?;
             let b = Side::new(dir.path(), ("b", B), ("a", A))?;
             let listener = listen(&a.net, 0)?;
-            Ok((dir, a, b, listener))
+            Ok(Some((dir, a, b, listener)))
         }
 
         fn open(
@@ -477,7 +498,9 @@ mod tests {
 
         #[test]
         fn exchange_frames_both_ways() -> Result<()> {
-            let (_dir, a, b, listener) = pair()?;
+            let Some((_dir, a, b, listener)) = pair()? else {
+                return Ok(());
+            };
             #[cfg(target_os = "linux")]
             assert_eq!(socket::interface(a.net.me.ip)?, "lo");
             let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
@@ -499,7 +522,9 @@ mod tests {
 
         #[test]
         fn apps_keep_separate_namespaces() -> Result<()> {
-            let (_dir, a, b, listener) = pair()?;
+            let Some((_dir, a, b, listener)) = pair()? else {
+                return Ok(());
+            };
             let (server, client) = open(&a, &b, &listener, ("draft/1", "tags/1"));
             fails(server, "mismatch");
             fails(client, "mismatch");
@@ -508,7 +533,9 @@ mod tests {
 
         #[test]
         fn exclusion_while_connected_stops_both_directions() -> Result<()> {
-            let (_dir, a, b, listener) = pair()?;
+            let Some((_dir, a, b, listener)) = pair()? else {
+                return Ok(());
+            };
             let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
             let (mut server, mut client) = (server?, client?);
             client.send(b"before")?;
@@ -526,7 +553,9 @@ mod tests {
 
         #[test]
         fn frame_in_flight_when_excluded_is_discarded() -> Result<()> {
-            let (_dir, a, b, listener) = pair()?;
+            let Some((_dir, a, b, listener)) = pair()? else {
+                return Ok(());
+            };
             let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
             let (mut server, mut client) = (server?, client?);
             std::thread::scope(|s| {
@@ -541,7 +570,9 @@ mod tests {
 
         #[test]
         fn disabled_or_unpinned_policy_refuses() -> Result<()> {
-            let (_dir, a, b, listener) = pair()?;
+            let Some((_dir, a, b, listener)) = pair()? else {
+                return Ok(());
+            };
             Policy::update(&a.policy, |p| {
                 p.enabled = false;
                 Ok(())
@@ -559,7 +590,9 @@ mod tests {
 
         #[test]
         fn missing_or_changed_peer_identity_refuses() -> Result<()> {
-            let (_dir, a, b, listener) = pair()?;
+            let Some((_dir, a, b, listener)) = pair()? else {
+                return Ok(());
+            };
             let peer: IpAddr = B.parse()?;
             a.daemon.whois.lock().unwrap().remove(&peer);
             fails(
@@ -582,7 +615,9 @@ mod tests {
                 "missing Tailscale StableID",
             );
             // The connecting side checks the listener the same way.
-            let (_dir, a, b, listener) = pair()?;
+            let Some((_dir, a, b, listener)) = pair()? else {
+                return Ok(());
+            };
             b.daemon.whois.lock().unwrap().remove(&A.parse()?);
             fails(
                 open(&a, &b, &listener, ("draft/1", "draft/1")).1,
@@ -593,7 +628,9 @@ mod tests {
 
         #[test]
         fn peer_removed_or_readdressed_mid_session_stops_it() -> Result<()> {
-            let (_dir, a, b, listener) = pair()?;
+            let Some((_dir, a, b, listener)) = pair()? else {
+                return Ok(());
+            };
             let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
             let (server, _client) = (server?, client?);
             server.check()?;
@@ -606,7 +643,9 @@ mod tests {
 
         #[test]
         fn local_address_reuse_is_not_a_peer() -> Result<()> {
-            let (_dir, a, _b, listener) = pair()?;
+            let Some((_dir, a, _b, listener)) = pair()? else {
+                return Ok(());
+            };
             let port = listener.local_addr()?.port();
             // A local process using this device's own Tailscale address.
             let me = a.net.me.clone();
@@ -626,7 +665,9 @@ mod tests {
 
         #[test]
         fn listener_on_another_address_is_the_wrong_endpoint() -> Result<()> {
-            let (_dir, a, b, _listener) = pair()?;
+            let Some((_dir, a, b, _listener)) = pair()? else {
+                return Ok(());
+            };
             let other = TcpListener::bind("127.0.0.4:0")?;
             let port = other.local_addr()?.port();
             std::thread::scope(|s| {
@@ -639,7 +680,9 @@ mod tests {
 
         #[test]
         fn listener_rebinds_after_restart_but_never_shares_a_live_port() -> Result<()> {
-            let (_dir, a, b, listener) = pair()?;
+            let Some((_dir, a, b, listener)) = pair()? else {
+                return Ok(());
+            };
             let port = listener.local_addr()?.port();
             assert!(listen(&a.net, port).is_err());
             let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
@@ -670,7 +713,9 @@ mod tests {
             // VPN or CGNAT route that overlaps 100.64.0.0/10. (Linux still
             // delivers same-host traffic to a bound listener; verification
             // rejects it, see local_address_reuse_is_not_a_peer.)
-            let (_dir, a, _b, listener) = pair()?;
+            let Some((_dir, a, _b, listener)) = pair()? else {
+                return Ok(());
+            };
             let lo = Some(b"lo".to_vec());
             assert_eq!(Socket::from(listener.try_clone()?).device()?, lo);
             let me = a.net.me.clone();
