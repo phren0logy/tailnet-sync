@@ -2,13 +2,13 @@
 
 ## Unreleased
 
-Documentation only: Omatags renamed Heddly; product decisions and the ownership split (`docs/decisions.md`), alternatives
+Documentation only: product decisions and the ownership split (`docs/decisions.md`), alternatives
 considered (`docs/alternatives.md`), API docs for every public item, local
 checks (`scripts/check.sh`) in place of hosted CI.
 
 ## 0.1.0 — 2026-12-13
 
-First pilot release, tested by Dashtext and Heddly (then called Omatags) between two Linux
+First pilot release, tested by Dashtext and Heddly between two Linux
 devices with synthetic libraries.
 
 - `discover`, `verify`, `Device`, `Network`: identity from the local
