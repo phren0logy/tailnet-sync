@@ -165,6 +165,10 @@ fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str], limit: Duration) -> 
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // Finder launches lack the shell context the macOS app uses to select
+    // CLI mode. Otherwise it can exit successfully with a GUI message.
+    #[cfg(target_os = "macos")]
+    command.env("TAILSCALE_BE_CLI", "1");
     // Without this, a GUI app flashes a console window for every call.
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
@@ -533,6 +537,14 @@ mod tests {
         assert!(verify_with(&net, ip, &s, reply).is_err());
         s["Peer"] = Value::Null;
         assert!(verify_with(&net, ip, &s, reply).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_requests_cli_mode_for_the_child() -> Result<()> {
+        let output = run("/usr/bin/printenv", &["TAILSCALE_BE_CLI"], DAEMON_LIMIT)?;
+        assert_eq!(output, b"1\n");
         Ok(())
     }
 
