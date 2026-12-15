@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 — unreleased
+## 0.2.0 — 2026-12-15
 
 The API frozen for the pilot; see [docs/api-0.2.md](docs/api-0.2.md). No
 eligibility changes, and the session hello is byte for byte the 0.1 hello,
