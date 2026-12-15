@@ -142,8 +142,10 @@ it, keep your own durable state, and retry later with a new session.
   install locations: the Mac app bundle
   (`/Applications/Tailscale.app/Contents/MacOS/Tailscale`), Homebrew, and
   `%ProgramFiles%\Tailscale` on Windows. Apps started from Finder or the
-  Start menu often have a short search path. On Windows it runs without a
-  console window.
+  Start menu often have a short search path. On macOS it sets
+  `TAILSCALE_BE_CLI=1` for the command, because without a shell's
+  environment the app binary starts as the GUI instead of the CLI. On
+  Windows it runs without a console window.
 - On Windows, a policy save retries for up to 2 seconds while another
   process has the file open, because Windows refuses to replace an open
   file.
@@ -165,8 +167,12 @@ it, keep your own durable state, and retry later with a new session.
   every incoming connection, so unknown addresses stay cheap to refuse.
 - Interface binding: Linux uses `SO_BINDTODEVICE` (Linux 5.7 or later for
   unprivileged use) and macOS `IP_BOUND_IF`, both on the interface that
-  owns the Tailscale address. Windows binds only the address; Tailscale's
-  per-peer routes normally keep its traffic on the Tailscale adapter.
+  owns the Tailscale address. Windows binds only the address, which is
+  enough there: Windows uses the strong host model by default, so a socket
+  bound to the Tailscale address can send only through the adapter that
+  owns it. A send that would leave by another adapter fails instead of
+  leaking (checked on Windows 11, where weak host send and receive were
+  off on every adapter).
 
 ## Alternatives considered
 

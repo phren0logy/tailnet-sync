@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.6 — unreleased
+
+No API or eligibility changes.
+
+- macOS: `tailscale` commands run with `TAILSCALE_BE_CLI=1`. The Mac app's
+  binary is both the menu-bar app and the CLI. Without a shell's
+  environment, as for an app opened from Finder, it acted as the GUI:
+  it printed "The Tailscale GUI failed to start" and exited 0, so every
+  check failed with "invalid Tailscale reply" and the app never synced.
+  Checked on a Mac with an empty environment: without the variable, the
+  GUI message; with it, valid JSON and a real exchange with a Linux peer.
+
 ## 0.1.5 — 2026-12-13
 
 No API or eligibility changes.
