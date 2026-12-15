@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.6 — unreleased
+## 0.1.6 — 2026-12-15
 
 No API or eligibility changes.
 
