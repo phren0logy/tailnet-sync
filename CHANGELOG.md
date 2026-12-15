@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.7 — 2026-12-15
+
+No API or eligibility changes.
 
 - Sessions put their stream back in blocking mode. On macOS and Windows a
   stream accepted from a non-blocking (polled) listener stays non-blocking,
