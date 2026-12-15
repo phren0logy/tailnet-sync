@@ -2,8 +2,15 @@
 
 ## 0.1.7 — 2026-12-15
 
-No API or eligibility changes.
+No eligibility changes. One additive field.
 
+- `Policy` reads and keeps an optional `names` map (device ID to last seen
+  display name). 0.1 builds never write new names; the field exists so a
+  policy written by 0.2, which records names for status, still loads after
+  rolling back to 0.1.7. A policy without names is written exactly as
+  before. The field is public, so code that builds a `Policy` from its
+  fields or destructures it without `..` needs updating; neither pilot app
+  does.
 - Sessions put their stream back in blocking mode. On macOS and Windows a
   stream accepted from a non-blocking (polled) listener stays non-blocking,
   and every wait for a frame became a busy loop that used a full CPU core

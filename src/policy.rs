@@ -34,6 +34,11 @@ pub struct Policy {
     /// Last successful sync by ID, in Unix seconds.
     #[serde(deserialize_with = "unique_times")]
     pub last_sync: BTreeMap<String, u64>,
+    /// The last display name seen for a device ID. Display only, never
+    /// identity. 0.1 builds read and keep it but do not write new names;
+    /// it exists so a policy written by a later build still loads here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub names: BTreeMap<String, String>,
 }
 
 impl Default for Policy {
@@ -43,6 +48,7 @@ impl Default for Policy {
             tailnet: None,
             excluded: BTreeSet::new(),
             last_sync: BTreeMap::new(),
+            names: BTreeMap::new(),
         }
     }
 }
@@ -147,6 +153,8 @@ impl Policy {
             self.excluded
                 .iter()
                 .chain(self.last_sync.keys())
+                .chain(self.names.keys())
+                .chain(self.names.values())
                 .all(|id| valid_name(id)),
             "invalid sync ID"
         );
@@ -286,6 +294,39 @@ mod tests {
             r#"{"enabled":true,"tailnet":null,"excluded":[],"last_sync":{},"extra":1}"#,
             r#"{"enabled":true,"enabled":false,"tailnet":null,"excluded":[],"last_sync":{}}"#,
             r#"{"enabled":true,"tailnet":"home","excluded":[],"last_sync":{"a":1,"a":2}}"#,
+        ] {
+            fs::write(&path, json)?;
+            assert!(Policy::load(&path).is_err(), "{json}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn names_from_a_later_build_load_and_survive_updates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("policy.json");
+        // What a 0.2 build writes after excluding a device.
+        fs::write(
+            &path,
+            r#"{"enabled":true,"tailnet":"home","excluded":["a"],"last_sync":{"b":5},
+                "names":{"a":"laptop","b":"desktop"}}"#,
+        )?;
+        let policy = Policy::load(&path)?;
+        assert_eq!(policy.names["a"], "laptop");
+        Policy::update(&path, |p| {
+            p.last_sync.insert("b".into(), 6);
+            Ok(())
+        })?;
+        let policy = Policy::load(&path)?;
+        assert_eq!(policy.names.len(), 2);
+        assert_eq!(policy.last_sync["b"], 6);
+        // A policy without names is written exactly as before.
+        let plain = dir.path().join("plain.json");
+        Policy::update(&plain, |p| p.pin("home"))?;
+        assert!(!fs::read_to_string(&plain)?.contains("names"));
+        for json in [
+            r#"{"enabled":true,"tailnet":null,"excluded":[],"last_sync":{},"names":{"a":""}}"#,
+            r#"{"enabled":true,"tailnet":null,"excluded":[],"last_sync":{},"names":[]}"#,
         ] {
             fs::write(&path, json)?;
             assert!(Policy::load(&path).is_err(), "{json}");
