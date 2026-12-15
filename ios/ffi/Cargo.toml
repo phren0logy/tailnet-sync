@@ -1,0 +1,19 @@
+# The C interface for the iPhone prototype app. Not part of the library.
+[workspace]
+
+[package]
+name = "tsprobe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+tailnet-sync = { path = "../..", features = ["embedded"] }
+
+[profile.release]
+panic = "abort"
