@@ -34,4 +34,4 @@ Findings:
 - Each new desktop listener must discover again to recognize a device that
   joined after it started (the exchange example now does this per
   connection; apps already discover periodically).
-- App size: about 23 MB for the signed debug build (Go node plus Rust).
+- App size: about 23 MB for an unsigned release build (Go node plus Rust).
