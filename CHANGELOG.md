@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Sessions put their stream back in blocking mode. On macOS and Windows a
+  stream accepted from a non-blocking (polled) listener stays non-blocking,
+  and every wait for a frame became a busy loop that used a full CPU core
+  for up to 12 seconds. Results were still correct.
+
 ## 0.1.6 — 2026-12-15
 
 No API or eligibility changes.

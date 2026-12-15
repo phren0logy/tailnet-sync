@@ -172,6 +172,10 @@ impl Session {
         path: &Path,
     ) -> Result<Self> {
         ensure!(!app.is_empty(), "missing app name");
+        // A stream accepted from a non-blocking listener is itself
+        // non-blocking on macOS and Windows. The deadlines below need
+        // blocking reads and writes; otherwise every wait spins the CPU.
+        stream.set_nonblocking(false)?;
         // The length prefix and payload are separate writes; without this,
         // small frames can wait for a delayed ACK (about 40 ms).
         stream.set_nodelay(true)?;
@@ -523,6 +527,41 @@ mod tests {
                 sender.join().unwrap()
             })?;
             assert!(client.send(&vec![0; MAX_FRAME + 1]).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn a_stream_from_a_polled_listener_blocks_again() -> Result<()> {
+            let Some((_dir, a, b, listener)) = pair()? else {
+                return Ok(());
+            };
+            // Apps poll a non-blocking listener so they can stop it. macOS
+            // and Windows pass that mode on to accepted streams, which would
+            // turn every wait for a frame into a busy loop.
+            let port = listener.local_addr()?.port();
+            listener.set_nonblocking(true)?;
+            let (server, client) = std::thread::scope(|s| {
+                let client = s.spawn(|| b.connect(port, "draft/1"));
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(e) => return Err(anyhow::Error::from(e)),
+                    }
+                };
+                stream.set_nonblocking(true)?;
+                let server =
+                    Session::open(stream, a.daemon.clone(), &a.net, None, "draft/1", &a.policy);
+                Ok::<_, anyhow::Error>((server, client.join().unwrap()))
+            })?;
+            let (server, _client) = (server?, client?);
+            let mut probe = server.stream.try_clone()?;
+            probe.set_read_timeout(Some(Duration::from_millis(100)))?;
+            let started = Instant::now();
+            assert!(probe.read(&mut [0; 1]).is_err());
+            assert!(started.elapsed() >= Duration::from_millis(80));
             Ok(())
         }
 
