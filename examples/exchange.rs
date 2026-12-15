@@ -42,6 +42,9 @@ fn main() -> Result<()> {
             for _ in 0..count {
                 let incoming = listener.accept()?;
                 let started = Instant::now();
+                // Discover again so devices that joined since the listener
+                // started are recognized.
+                let net = discover()?;
                 let mut session = match incoming.authenticate(&app, &net) {
                     Ok(session) => session,
                     Err(e) => {
