@@ -46,8 +46,8 @@ tailnet-sync = { git = "https://github.com/phren0logy/tailnet-sync", tag = "v0.1
   Tailscale accounts, or the address moving to another device ends the
   session at the next frame. A frame that arrives after an exclusion is
   discarded with an error.
-- **Sockets stay on Tailscale.** `listen` binds to this device's Tailscale
-  address; `Session::connect` connects from it. On Linux and macOS both
+- **Sockets stay on Tailscale.** `App::listen` binds to this device's
+  Tailscale address; `App::connect` connects from it. On Linux and macOS both
   sockets are also bound to the interface that owns the address (normally
   `tailscale0` or a `utun` device), and Windows keeps address-bound traffic
   on the owning adapter by itself. So a connection can never follow a LAN,
@@ -56,33 +56,48 @@ tailnet-sync = { git = "https://github.com/phren0logy/tailnet-sync", tag = "v0.1
 ## API
 
 ```rust,no_run
-use std::path::Path;
-use tailnet_sync::{discover, listen, Policy, Session};
+use tailnet_sync::{discover, App, ErrorKind, Policy};
 
 fn main() -> anyhow::Result<()> {
-    let policy = Path::new("/home/me/.local/share/myapp/sync-policy.json");
+    // The app string names the protocol, version and namespace; both ends
+    // must match exactly. The policy file is this app's own.
+    let app = App::new("notes/1", "/home/me/.local/share/notes/sync-policy.json")?;
     let net = discover()?; // this device, eligible peers, stable tailnet ID
     // Pin the tailnet on first use. Fails if sync is off or the account changed.
-    Policy::update(policy, |p| p.pin(&net.tailnet))?;
+    Policy::update(app.policy_path(), |p| p.pin(&net.tailnet))?;
 
-    // Listening side.
-    let listener = listen(&net, 49372)?;
-    let mut session = Session::accept(listener.accept()?.0, &net, "myapp/1", policy)?;
-    let frame = session.receive()?;
-    session.send(&frame)?;
+    // Listening side. Accepting is cheap; authenticating calls Tailscale and
+    // waits for the peer's hello, so do it on a worker thread.
+    let listener = app.listen(&net, 49372)?;
+    let incoming = listener.accept()?; // an error here means: rebuild the listener
+    match incoming.authenticate(&app, &net) {
+        Ok(mut session) => {
+            let frame = session.receive()?;
+            session.send(&frame)?;
+        }
+        // Another app sharing the port; normal, not worth a log line.
+        Err(e) if e.kind() == ErrorKind::AppMismatch => {}
+        Err(e) => eprintln!("refused a connection: {e}"),
+    }
 
     // Connecting side.
-    let peer = &net.peers[0];
-    let mut session = Session::connect(&net, peer, 49372, "myapp/1", policy)?;
-    session.send(b"opaque bytes")?;
-    let _reply = session.receive()?;
+    if let Some(peer) = net.peers.first() {
+        let mut session = app.connect(&net, peer, 49372)?;
+        session.send(b"opaque bytes")?;
+        let _reply = session.receive()?;
 
-    // Exclude a device. Use update for every write so two processes cannot
-    // lose each other's changes.
-    Policy::update(policy, |p| {
-        p.excluded.insert(peer.id.clone());
-        Ok(())
-    })?;
+        // Record a sync only after both ends committed. Use update for every
+        // write so two processes cannot lose each other's changes.
+        Policy::update(app.policy_path(), |p| {
+            p.check(session.tailnet(), &peer.id)?;
+            p.record_sync(peer, 1_700_000_000);
+            Ok::<_, anyhow::Error>(())
+        })?;
+    }
+
+    // What a sync screen shows. No Tailscale call, no writes.
+    let status = app.status(Some(&net))?;
+    println!("{:?}: {} devices", status.state, status.peers.len());
     Ok(())
 }
 ```
@@ -91,15 +106,27 @@ fn main() -> anyhow::Result<()> {
 | --- | --- |
 | `discover() -> Network` | Ask the daemon for this device (`me`), eligible `peers` and the stable `tailnet` ID. Candidates only. |
 | `verify(&Network, IpAddr) -> Device` | Re-run discovery and `whois` for a socket's peer address. Sessions call this for you. |
-| `Device { id, name, ip, online }` | `id` is Tailscale's stable node ID; use it for exclusions and receipts (it changes if the device logs out and back in). `name` is the MagicDNS host label, for display only. |
-| `Policy` | `load`, `save`, `update`, `pin`, `allows`. Prefer `update` for writes; it locks `<path>.lock`. |
-| `listen(&Network, port) -> TcpListener` | Listener on the Tailscale address, interface-bound on Linux and macOS, `SO_REUSEADDR` for quick restarts (never a shared live port). |
-| `Session::connect` / `Session::accept` | Open a session. `app` is the protocol name, version and namespace, such as `"heddly/2"`; both ends must match exactly, so bump it when your wire format changes. |
+| `Device { id, name, ip, online }` | `id` is Tailscale's stable node ID; use it for exclusions and receipts (it changes if the device logs out and back in). `name` is the MagicDNS host label, for display only. `Device::new` and `Network::new` build test values; sessions never trust them. |
+| `App::new(name, policy_path)` | One app string (such as `"notes/1"`; bump it when your wire format changes) and its policy file. |
+| `App::listen(&net, port) -> Listener` | Listener on the Tailscale address, interface-bound on Linux and macOS, `SO_REUSEADDR` for quick restarts (never a shared live port). |
+| `Listener::accept` / `try_accept` | The next connection as an `Incoming`, without any Tailscale call. `try_accept` returns `None` when nothing waits (after `set_nonblocking(true)`). Errors mean the listener failed. The OS socket is exposed (`AsFd`, `AsSocket`) for apps that wait on several sources. |
+| `Incoming::peer(&net)` / `authenticate(&app, &net)` | A cheap, advisory lookup of the sender, and the full check (Tailscale, policy, hello) that returns a `Session`. Errors concern that connection only. |
+| `App::connect(&net, &peer, port) -> Session` | Connect and authenticate. |
 | `Session::send` / `receive` | One frame each, at most `MAX_FRAME` (2 MiB), 12 s deadline per frame. The deadline includes waiting for the peer to start sending, so keep work between frames short; a full frame needs roughly 1.4 Mbit/s. |
 | `Session::peer`, `tailnet`, `check` | The verified peer, the pinned tailnet ID, and an explicit re-check. |
+| `Policy` | `load` and `update` (locked) by path; `pin`, `allows`, `check` (says why not), `exclude`, `include`, `record_sync`. |
+| `App::status(Option<&Network>) -> Status` | A read-only snapshot: `State` (`Off`, `TailnetChanged`, `NotPinned`, `TailscaleUnavailable`, `Ready`) and each known device with its name, exclusion and last sync. |
 
-Errors are `anyhow::Error`. Treat any error as the end of the session: drop
-it, keep your own durable state, and retry later with a new session.
+Errors are `tailnet_sync::Error`, which works with `?` in `anyhow` code.
+`error.kind()` gives an `ErrorKind`: Tailscale unavailable; paused (`SyncOff`,
+`Excluded`, `NotPinned`, `TailnetChanged`); identity (`UnknownPeer`,
+`PeerChanged`, `LocalIdentityChanged`); compatibility (`AppMismatch`,
+`VersionMismatch`); listener (`AddressInUse`, `Bind`, `Listener`); transfer
+(`Connect`, `Interrupted`, `Timeout`, `InvalidFrame`); policy file
+(`PolicyRead`, `PolicyWrite`). `is_paused()` and `is_transient()` group them.
+Treat any session error as the end of the session: drop it, keep your own
+durable state, and retry later with a new session. The design notes are in
+[docs/api-0.2.md](docs/api-0.2.md).
 
 ## Trust boundary
 
@@ -112,10 +139,10 @@ it, keep your own durable state, and retry later with a new session.
 - **Exclusions name a device ID.** If an excluded device logs out and back in
   (or rejoins as a new node), Tailscale gives it a new ID and it becomes
   eligible again. Turning sync off is the reliable way to stop all sync.
-- **Use `listen`.** `Session::accept` also works with a listener the app
-  built itself, but then the interface binding is missing.
-- **Use `Policy::update` for writes.** `Policy::save` is kept for
-  compatibility; it does not lock.
+- **`Incoming::peer` is advisory.** It only looks the address up in the
+  network you pass. `authenticate` repeats every check with the daemon.
+- **Use `Policy::update` for writes.** It locks the file, so two processes
+  cannot lose each other's changes.
 - **Sessions have per-frame limits, not a total time limit.** Apps decide
   how long a session may stay open and how many to accept at once. Addresses
   that are not known peers are refused before any daemon call.
@@ -202,8 +229,11 @@ call Tailscale or touch real app data.
 
 ## Versioning
 
-Changes are listed in [CHANGELOG.md](CHANGELOG.md). Within `0.1.x` the API
-only grows: no signature changes or removals. Changes that make eligibility
+Changes are listed in [CHANGELOG.md](CHANGELOG.md). `0.2` is the API frozen
+for the pilot: within `0.2.x` it only grows, with no signature changes or
+removals. Types marked non-exhaustive may gain fields and variants. The
+session hello is unchanged from `0.1`, so `0.1.x` and `0.2.x` devices sync
+with each other. Changes that make eligibility
 stricter (as the same-owner rule did) are released only after both apps pass
 their synthetic two-device tests on the exact revision.
 

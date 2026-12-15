@@ -22,6 +22,8 @@ use socket2::Type;
 
 use crate::Device;
 use crate::Network;
+use crate::error::ErrorKind;
+use crate::error::Kind;
 
 /// Listen for sessions on this device's Tailscale address only.
 ///
@@ -34,14 +36,21 @@ use crate::Network;
 /// because there the option would let another program share the port.
 /// Fails if no interface owns the address, for example in Tailscale's
 /// userspace-networking mode.
-pub fn listen(net: &Network, port: u16) -> Result<TcpListener> {
-    let socket = pinned(net.me.ip)?;
+pub(crate) fn listen(net: &Network, port: u16) -> Result<TcpListener> {
+    let socket = pinned(net.me.ip).kind(ErrorKind::Bind)?;
     #[cfg(unix)]
-    socket.set_reuse_address(true)?;
-    socket
-        .bind(&SocketAddr::new(net.me.ip, port).into())
-        .with_context(|| format!("bind {}:{port}", net.me.ip))?;
-    socket.listen(16)?;
+    socket.set_reuse_address(true).kind(ErrorKind::Bind)?;
+    if let Err(error) = socket.bind(&SocketAddr::new(net.me.ip, port).into()) {
+        let kind = if error.kind() == std::io::ErrorKind::AddrInUse {
+            ErrorKind::AddressInUse
+        } else {
+            ErrorKind::Bind
+        };
+        return Err(error)
+            .with_context(|| format!("bind {}:{port}", net.me.ip))
+            .kind(kind);
+    }
+    socket.listen(16).kind(ErrorKind::Bind)?;
     Ok(socket.into())
 }
 
@@ -53,12 +62,15 @@ pub(crate) fn dial(
     port: u16,
     timeout: Duration,
 ) -> Result<TcpStream> {
-    let socket = pinned(net.me.ip)?;
-    socket.bind(&SocketAddr::new(net.me.ip, 0).into())?;
-    socket
-        .connect_timeout(&SocketAddr::new(peer.ip, port).into(), timeout)
-        .with_context(|| format!("connect {}:{port}", peer.ip))?;
-    Ok(socket.into())
+    let connect = || -> Result<TcpStream> {
+        let socket = pinned(net.me.ip)?;
+        socket.bind(&SocketAddr::new(net.me.ip, 0).into())?;
+        socket
+            .connect_timeout(&SocketAddr::new(peer.ip, port).into(), timeout)
+            .with_context(|| format!("connect {}:{port}", peer.ip))?;
+        Ok(socket.into())
+    };
+    connect().kind(ErrorKind::Connect)
 }
 
 fn pinned(ip: IpAddr) -> Result<Socket> {

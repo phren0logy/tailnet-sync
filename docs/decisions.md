@@ -23,6 +23,17 @@ situation they describe changes.
   push and tag. Blacksmith only serves GitHub organizations.
 - **No adopted libraries for now.** See [alternatives.md](alternatives.md).
 
+## 2026-12-15
+
+- **0.2 is the API frozen for the pilot.** New features need a concrete app
+  need and both apps' agreement. Phones, IPv6 and Tailscale's
+  userspace-networking mode are not built, but the API leaves room for them
+  (see [api-0.2.md](api-0.2.md)).
+- **Phones are undecided.** A phone cannot ask the system Tailscale app who
+  a peer is, so a phone app would embed its own Tailscale node and appear as
+  its own tailnet device. Whether that is acceptable is decided with a phone
+  prototype.
+
 ## Ownership (agreed with Dashtext and Heddly, 2026-12-13)
 
 Sync is automatic between all eligible devices running a compatible app, with
@@ -51,6 +62,6 @@ Rules both apps follow:
   sync cycle or after a failed connection (not for every incoming
   connection), and rebuild the listener if this device's Tailscale address
   changes.
-- No status API for now. A read-only `status()` helper (where "Ready" means
-  eligible only) will be added only when an app needs it and both apps
-  agree. No new status files or device controllers.
+- Status is `App::status`, a read-only snapshot (agreed with both apps for
+  0.2, 2026-12-15). "Ready" means eligible only. No new status files or
+  device controllers.

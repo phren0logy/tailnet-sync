@@ -2,7 +2,7 @@
 
 [package]
 name = "tailnet-sync"
-version = "0.1.7"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Tailscale-verified, policy-checked framed sessions between one person's devices"
@@ -21,3 +21,6 @@ tempfile = "3"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }

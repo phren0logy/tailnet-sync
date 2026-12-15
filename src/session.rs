@@ -2,7 +2,7 @@
 //! own daemon. A hello is a consistency check, never an identity credential.
 #[cfg(test)]
 use std::fs;
-use std::io::ErrorKind;
+use std::io::ErrorKind as IoKind;
 use std::io::Read;
 use std::io::Write;
 #[cfg(test)]
@@ -16,17 +16,19 @@ use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::Result;
-use anyhow::ensure;
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::Device;
 use crate::Network;
 use crate::Policy;
+use crate::error::Error;
+use crate::error::ErrorKind;
+use crate::error::Kind;
+use crate::error::require;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use crate::socket;
-use crate::socket::dial;
-use crate::tailnet::Cli;
 use crate::tailnet::Daemon;
 use crate::tailnet::verify_from;
 
@@ -36,7 +38,12 @@ const CHUNK: usize = 64 * 1024;
 /// Each frame, including the wait for the peer to start sending it, must
 /// finish within this time. A full 2 MiB frame therefore needs roughly
 /// 1.4 Mbit/s.
-const TIMEOUT: Duration = Duration::from_secs(12);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(12);
+/// The transport version this build speaks. Version 1 is the 0.1 hello,
+/// which carries no version field; later versions add one.
+const VERSION: u64 = 1;
+const MAX_HELLO: usize = 2048;
+
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Hello {
@@ -44,25 +51,47 @@ struct Hello {
     tailnet: String,
     node: String,
     target: String,
+    /// Absent in version 1, so 0.1 peers accept this hello unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<u64>,
 }
 
 impl Hello {
-    fn check(&self, other: &Self) -> Result<()> {
-        ensure!(
-            other.app == self.app
-                && other.tailnet == self.tailnet
-                && other.node == self.target
-                && other.target == self.node,
-            "peer or protocol mismatch"
+    /// Check the peer's hello against ours. The version is read before the
+    /// strict parse, so a later version with new fields still gets a clear
+    /// "update" error instead of a parse failure.
+    fn check(&self, bytes: &[u8]) -> Result<()> {
+        let value: Value = serde_json::from_slice(bytes).kind(ErrorKind::InvalidFrame)?;
+        let version = match value.get("version") {
+            None => Some(1),
+            Some(v) => v.as_u64(),
+        };
+        require!(
+            version == Some(VERSION),
+            VersionMismatch,
+            "the peer uses a different sync transport version; update the older device"
+        );
+        let other: Self = serde_json::from_value(value).kind(ErrorKind::InvalidFrame)?;
+        require!(
+            other.app == self.app,
+            AppMismatch,
+            "peer or protocol mismatch: the peer runs a different app"
+        );
+        require!(
+            other.tailnet == self.tailnet && other.node == self.target && other.target == self.node,
+            PeerChanged,
+            "peer or protocol mismatch: the peer expected a different device"
         );
         Ok(())
     }
 }
+
 fn remaining(end: Instant) -> Result<Duration> {
     end.checked_duration_since(Instant::now())
         .filter(|v| !v.is_zero())
-        .context("frame timed out")
+        .ok_or_else(|| Error::new(ErrorKind::Timeout, "frame timed out").into())
 }
+
 /// Run one socket call, retrying if a signal interrupted it. Linux never
 /// restarts a read or write on a socket with a timeout after a signal
 /// handler runs, so without this any signal in the app could end a session.
@@ -71,38 +100,44 @@ fn retry(mut call: impl FnMut() -> std::io::Result<usize>) -> Result<Option<usiz
     loop {
         match call() {
             Ok(n) => return Ok(Some(n)),
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            Err(e) if e.kind() == IoKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), IoKind::WouldBlock | IoKind::TimedOut) => {
                 return Ok(None);
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e).kind(ErrorKind::Interrupted),
         }
     }
 }
+
 fn write(stream: &mut TcpStream, data: &[u8], limit: usize) -> Result<()> {
-    ensure!(data.len() <= limit, "oversized frame");
+    require!(data.len() <= limit, InvalidFrame, "oversized frame");
     let end = Instant::now() + TIMEOUT;
     for mut bytes in [&(data.len() as u32).to_be_bytes()[..], data] {
         while !bytes.is_empty() {
-            stream.set_write_timeout(Some(remaining(end)?))?;
+            stream
+                .set_write_timeout(Some(remaining(end)?))
+                .kind(ErrorKind::Interrupted)?;
             let Some(n) = retry(|| stream.write(bytes))? else {
                 continue;
             };
-            ensure!(n != 0, "connection closed");
+            require!(n != 0, Interrupted, "connection closed");
             bytes = &bytes[n..];
         }
     }
     Ok(())
 }
+
 fn read(stream: &mut TcpStream, limit: usize) -> Result<Vec<u8>> {
     let end = Instant::now() + TIMEOUT;
     let mut fill = |mut bytes: &mut [u8]| -> Result<()> {
         while !bytes.is_empty() {
-            stream.set_read_timeout(Some(remaining(end)?))?;
+            stream
+                .set_read_timeout(Some(remaining(end)?))
+                .kind(ErrorKind::Interrupted)?;
             let Some(n) = retry(|| stream.read(bytes))? else {
                 continue;
             };
-            ensure!(n != 0, "incomplete frame");
+            require!(n != 0, Interrupted, "incomplete frame: connection closed");
             bytes = &mut bytes[n..];
         }
         Ok(())
@@ -110,7 +145,7 @@ fn read(stream: &mut TcpStream, limit: usize) -> Result<Vec<u8>> {
     let mut size = [0; 4];
     fill(&mut size)?;
     let len = u32::from_be_bytes(size) as usize;
-    ensure!(len <= limit, "oversized frame");
+    require!(len <= limit, InvalidFrame, "oversized frame");
     // Grow with the data actually received, so a length prefix alone
     // cannot make us hold MAX_FRAME bytes for the whole deadline.
     let mut bytes = Vec::new();
@@ -120,6 +155,28 @@ fn read(stream: &mut TcpStream, limit: usize) -> Result<Vec<u8>> {
         fill(&mut bytes[start..])?;
     }
     Ok(bytes)
+}
+
+/// Return a stream to the blocking mode the frame deadlines need.
+///
+/// A stream accepted from a non-blocking listener is itself non-blocking on
+/// macOS and Windows, and every wait would spin the CPU. On Windows a
+/// stream accepted from a listener registered with `WSAEventSelect` also
+/// inherits that registration, and Windows refuses to make it blocking
+/// until the registration is cleared.
+fn blocking(stream: &TcpStream) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::WSAEventSelect;
+        // SAFETY: the socket is open for the duration of the call; a null
+        // event with no network events clears any registration.
+        let status = unsafe { WSAEventSelect(stream.as_raw_socket() as _, 0, 0) };
+        if status != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    stream.set_nonblocking(false)
 }
 
 /// One authenticated, policy-checked exchange with one peer.
@@ -132,6 +189,9 @@ fn read(stream: &mut TcpStream, limit: usize) -> Result<Vec<u8>> {
 /// frame. Frames are opaque byte strings of at most [`MAX_FRAME`] bytes, each
 /// with its own 12 second deadline. Discard the session after any error; the
 /// app owns retries and durable receipts.
+///
+/// Open one with [`App::connect`](crate::App::connect) or
+/// [`Incoming::authenticate`](crate::Incoming::authenticate).
 pub struct Session {
     stream: TcpStream,
     network: Network,
@@ -139,110 +199,93 @@ pub struct Session {
     policy: PathBuf,
     daemon: Arc<dyn Daemon>,
 }
+
 impl Session {
-    /// Connect to `peer`, a member of `net.peers`, from this device's
-    /// Tailscale address. `app` names the protocol and namespace, for example
-    /// `"heddly/1"`; both ends must use the same value. `path` is this app's
-    /// policy file.
-    pub fn connect(
-        net: &Network,
-        peer: &Device,
-        port: u16,
-        app: &str,
-        path: &Path,
-    ) -> Result<Self> {
-        ensure!(
-            net.peers.contains(peer) && Policy::load(path)?.allows(&net.tailnet, &peer.id),
-            "peer not allowed"
-        );
-        let stream = dial(net, peer, port, TIMEOUT)?;
-        Self::open(stream, Arc::new(Cli), net, Some(&peer.id), app, path)
-    }
-    /// Authenticate a connection from a listener, preferably one made by
-    /// [`listen`](crate::listen).
-    pub fn accept(stream: TcpStream, net: &Network, app: &str, path: &Path) -> Result<Self> {
-        Self::open(stream, Arc::new(Cli), net, None, app, path)
-    }
-    fn open(
+    pub(crate) fn open(
         mut stream: TcpStream,
         daemon: Arc<dyn Daemon>,
         net: &Network,
         expected: Option<&str>,
         app: &str,
         path: &Path,
-    ) -> Result<Self> {
-        ensure!(!app.is_empty(), "missing app name");
-        // A stream accepted from a non-blocking listener is itself
-        // non-blocking on macOS and Windows. The deadlines below need
-        // blocking reads and writes; otherwise every wait spins the CPU.
-        stream.set_nonblocking(false)?;
-        // The length prefix and payload are separate writes; without this,
-        // small frames can wait for a delayed ACK (about 40 ms).
-        stream.set_nodelay(true)?;
-        ensure!(
-            stream.local_addr()?.ip() == net.me.ip,
-            "wrong local endpoint"
-        );
-        let peer = verify_from(daemon.as_ref(), net, stream.peer_addr()?.ip())?;
-        ensure!(
-            expected.is_none_or(|id| id == peer.id)
-                && Policy::load(path)?.allows(&net.tailnet, &peer.id),
-            "peer not allowed"
-        );
-        let hello = Hello {
-            app: app.into(),
-            tailnet: net.tailnet.clone(),
-            node: net.me.id.clone(),
-            target: peer.id.clone(),
+    ) -> crate::Result<Self> {
+        let session = || -> Result<Self> {
+            require!(!app.is_empty(), InvalidArgument, "missing app name");
+            blocking(&stream).kind(ErrorKind::Interrupted)?;
+            // The length prefix and payload are separate writes; without
+            // this, small frames can wait for a delayed ACK (about 40 ms).
+            stream.set_nodelay(true).kind(ErrorKind::Interrupted)?;
+            let local = stream.local_addr().kind(ErrorKind::Interrupted)?;
+            require!(
+                local.ip() == net.me.ip,
+                LocalIdentityChanged,
+                "wrong local endpoint"
+            );
+            let remote = stream.peer_addr().kind(ErrorKind::Interrupted)?;
+            let peer = verify_from(daemon.as_ref(), net, remote.ip())?;
+            require!(
+                expected.is_none_or(|id| id == peer.id),
+                PeerChanged,
+                "peer changed"
+            );
+            Policy::load(path)?.check(&net.tailnet, &peer.id)?;
+            let hello = Hello {
+                app: app.into(),
+                tailnet: net.tailnet.clone(),
+                node: net.me.id.clone(),
+                target: peer.id.clone(),
+                version: None,
+            };
+            let bytes = serde_json::to_vec(&hello).context("encode hello")?;
+            write(&mut stream, &bytes, MAX_HELLO)?;
+            hello.check(&read(&mut stream, MAX_HELLO)?)?;
+            Ok(Self {
+                stream,
+                network: net.clone(),
+                peer,
+                policy: path.to_owned(),
+                daemon,
+            })
         };
-        write(&mut stream, &serde_json::to_vec(&hello)?, 2048)?;
-        hello.check(&serde_json::from_slice(&read(&mut stream, 2048)?)?)?;
-        Ok(Self {
-            stream,
-            network: net.clone(),
-            peer,
-            policy: path.to_owned(),
-            daemon,
-        })
+        session().or_kind(ErrorKind::PeerChanged)
     }
+
     /// The verified peer.
     pub fn peer(&self) -> &Device {
         &self.peer
     }
+
     /// The stable tailnet ID this session is pinned to.
     pub fn tailnet(&self) -> &str {
         &self.network.tailnet
     }
+
     /// Re-verify the peer with the daemon and reload the policy. Each call
     /// runs `tailscale status` and two `tailscale whois` lookups.
-    pub fn check(&self) -> Result<()> {
-        ensure!(
-            verify_from(
-                self.daemon.as_ref(),
-                &self.network,
-                self.stream.peer_addr()?.ip()
-            )?
-            .id == self.peer.id,
-            "peer changed"
-        );
-        ensure!(
-            Policy::load(&self.policy)?.allows(&self.network.tailnet, &self.peer.id),
-            "sync paused"
-        );
-        Ok(())
+    pub fn check(&self) -> crate::Result<()> {
+        let check = || -> Result<()> {
+            let remote = self.stream.peer_addr().kind(ErrorKind::Interrupted)?;
+            let peer = verify_from(self.daemon.as_ref(), &self.network, remote.ip())?;
+            require!(peer.id == self.peer.id, PeerChanged, "peer changed");
+            Policy::load(&self.policy)?.check(&self.network.tailnet, &self.peer.id)?;
+            Ok(())
+        };
+        check().or_kind(ErrorKind::PeerChanged)
     }
+
     /// Check, then send one frame.
-    pub fn send(&mut self, data: &[u8]) -> Result<()> {
+    pub fn send(&mut self, data: &[u8]) -> crate::Result<()> {
         self.check()?;
-        write(&mut self.stream, data, MAX_FRAME)
+        write(&mut self.stream, data, MAX_FRAME).or_kind(ErrorKind::Interrupted)
     }
+
     /// Receive one frame, then check. A frame that arrives after the peer
     /// was excluded or lost its identity is discarded with an error, so
     /// nothing unchecked is ever returned. (There is no check before the
     /// read: it would only fail sooner, at the cost of a second daemon
     /// round per frame.)
-    pub fn receive(&mut self) -> Result<Vec<u8>> {
-        let data = read(&mut self.stream, MAX_FRAME)?;
+    pub fn receive(&mut self) -> crate::Result<Vec<u8>> {
+        let data = read(&mut self.stream, MAX_FRAME).or_kind(ErrorKind::Interrupted)?;
         self.check()?;
         Ok(data)
     }
@@ -250,29 +293,80 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn kind_of(result: Result<()>) -> ErrorKind {
+        let error = result.expect_err("expected an error");
+        error
+            .downcast_ref::<Error>()
+            .expect("a kinded error")
+            .kind()
+    }
+
+    fn hellos() -> (Hello, Hello) {
+        let hello = |node: &str, target: &str| Hello {
+            app: "draft/1".into(),
+            node: node.into(),
+            target: target.into(),
+            tailnet: "a".into(),
+            version: None,
+        };
+        (hello("x", "y"), hello("y", "x"))
+    }
+
     #[test]
     fn reciprocal_identity() -> Result<()> {
-        let local = Hello {
-            app: "draft/1".into(),
-            node: "x".into(),
-            target: "y".into(),
-            tailnet: "a".into(),
-        };
-        let mut remote = Hello {
-            app: "draft/1".into(),
-            node: "y".into(),
-            target: "x".into(),
-            tailnet: "a".into(),
-        };
-        local.check(&remote)?;
+        let (local, mut remote) = hellos();
+        let bytes = |h: &Hello| serde_json::to_vec(h).unwrap();
+        local.check(&bytes(&remote))?;
         remote.app = "tags/1".into();
-        assert!(local.check(&remote).is_err());
+        assert_eq!(
+            kind_of(local.check(&bytes(&remote))),
+            ErrorKind::AppMismatch
+        );
         remote.app = local.app.clone();
         remote.node = "z".into();
-        assert!(local.check(&remote).is_err());
+        assert_eq!(
+            kind_of(local.check(&bytes(&remote))),
+            ErrorKind::PeerChanged
+        );
         remote.node = "y".into();
         remote.tailnet = "b".into();
-        assert!(local.check(&remote).is_err());
+        assert_eq!(
+            kind_of(local.check(&bytes(&remote))),
+            ErrorKind::PeerChanged
+        );
+        assert_eq!(kind_of(local.check(b"not json")), ErrorKind::InvalidFrame);
+        Ok(())
+    }
+
+    #[test]
+    fn the_hello_is_the_0_1_hello_and_later_versions_ask_for_an_update() -> Result<()> {
+        let (local, remote) = hellos();
+        // Byte for byte what 0.1 sends, so 0.1 peers (which reject unknown
+        // fields) keep accepting it during a rolling upgrade.
+        assert_eq!(
+            serde_json::to_string(&local)?,
+            r#"{"app":"draft/1","tailnet":"a","node":"x","target":"y"}"#
+        );
+        let mut value = serde_json::to_value(&remote)?;
+        value["version"] = 1.into();
+        local.check(&serde_json::to_vec(&value)?)?;
+        // A later version may also add fields this build does not know.
+        value["version"] = 2.into();
+        value["future"] = "field".into();
+        let later = serde_json::to_vec(&value)?;
+        assert_eq!(kind_of(local.check(&later)), ErrorKind::VersionMismatch);
+        value["version"] = "two".into();
+        assert_eq!(
+            kind_of(local.check(&serde_json::to_vec(&value)?)),
+            ErrorKind::VersionMismatch
+        );
+        // Unknown fields without a version bump stay an error.
+        value = serde_json::to_value(&remote)?;
+        value["extra"] = 1.into();
+        assert_eq!(
+            kind_of(local.check(&serde_json::to_vec(&value)?)),
+            ErrorKind::InvalidFrame
+        );
         Ok(())
     }
     #[test]
@@ -344,7 +438,8 @@ mod tests {
         use socket2::Type;
 
         use super::super::*;
-        use crate::listen;
+        use crate::socket::dial;
+        use crate::socket::listen;
         use crate::tailnet::discover_from;
 
         const A: &str = "127.0.0.1";
@@ -365,7 +460,11 @@ mod tests {
             }
             fn whois(&self, ip: IpAddr) -> Result<Value> {
                 let replies = self.whois.lock().unwrap();
-                replies.get(&ip).cloned().context("whois failed")
+                replies
+                    .get(&ip)
+                    .cloned()
+                    .context("whois failed")
+                    .kind(ErrorKind::TailscaleUnavailable)
             }
         }
 
@@ -419,12 +518,16 @@ mod tests {
             fn exclude(&self, id: &str) -> Result<()> {
                 Policy::update(&self.policy, |p| {
                     p.excluded.insert(id.into());
-                    Ok(())
+                    Ok::<_, anyhow::Error>(())
                 })
             }
 
-            fn accept(&self, listener: &TcpListener, app: &str) -> Result<Session> {
-                let stream = listener.accept()?.0;
+            fn app(&self, name: &str) -> crate::App {
+                crate::App::new(name, &self.policy).unwrap()
+            }
+
+            fn accept(&self, listener: &TcpListener, app: &str) -> crate::Result<Session> {
+                let stream = listener.accept().or_kind(ErrorKind::Listener)?.0;
                 Session::open(
                     stream,
                     self.daemon.clone(),
@@ -435,8 +538,9 @@ mod tests {
                 )
             }
 
-            fn connect(&self, port: u16, app: &str) -> Result<Session> {
-                let stream = connect_from(self.net.me.ip, (self.net.peers[0].ip, port))?;
+            fn connect(&self, port: u16, app: &str) -> crate::Result<Session> {
+                let stream = connect_from(self.net.me.ip, (self.net.peers[0].ip, port))
+                    .or_kind(ErrorKind::Connect)?;
                 let id = self.net.peers[0].id.clone();
                 Session::open(
                     stream,
@@ -492,7 +596,7 @@ mod tests {
             b: &Side,
             listener: &TcpListener,
             apps: (&str, &str),
-        ) -> (Result<Session>, Result<Session>) {
+        ) -> (crate::Result<Session>, crate::Result<Session>) {
             let port = listener.local_addr().unwrap().port();
             std::thread::scope(|s| {
                 let server = s.spawn(|| a.accept(listener, apps.0));
@@ -501,9 +605,9 @@ mod tests {
             })
         }
 
-        fn fails(result: Result<Session>, why: &str) {
-            let error = format!("{:#}", result.err().expect("expected an error"));
-            assert!(error.contains(why), "{error:?} does not mention {why:?}");
+        fn fails(result: crate::Result<Session>, kind: ErrorKind) {
+            let error = result.err().expect("expected an error");
+            assert_eq!(error.kind(), kind, "{error:?}");
         }
 
         #[test]
@@ -530,30 +634,31 @@ mod tests {
             Ok(())
         }
 
-        #[test]
-        fn a_stream_from_a_polled_listener_blocks_again() -> Result<()> {
+        /// Accept one session through the public listener API and check
+        /// that its stream blocks again. `prepare` puts the listener in the
+        /// mode under test.
+        fn blocks_again(prepare: impl FnOnce(&crate::Listener) -> Result<()>) -> Result<()> {
             let Some((_dir, a, b, listener)) = pair()? else {
                 return Ok(());
             };
-            // Apps poll a non-blocking listener so they can stop it. macOS
-            // and Windows pass that mode on to accepted streams, which would
-            // turn every wait for a frame into a busy loop.
+            drop(listener);
+            let app = a.app("draft/1");
+            let listener = app.listen(&a.net, 0)?;
             let port = listener.local_addr()?.port();
-            listener.set_nonblocking(true)?;
+            prepare(&listener)?;
+            assert!(listener.try_accept()?.is_none());
             let (server, client) = std::thread::scope(|s| {
                 let client = s.spawn(|| b.connect(port, "draft/1"));
-                let stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(e) => return Err(anyhow::Error::from(e)),
+                let incoming = loop {
+                    match listener.try_accept()? {
+                        Some(incoming) => break incoming,
+                        None => std::thread::sleep(Duration::from_millis(5)),
                     }
                 };
-                stream.set_nonblocking(true)?;
-                let server =
-                    Session::open(stream, a.daemon.clone(), &a.net, None, "draft/1", &a.policy);
+                // The pre-filter names the peer without asking the daemon.
+                assert_eq!(incoming.peer(&a.net).map(|d| d.id.as_str()), Some("b"));
+                assert_eq!(incoming.peer_addr().ip(), b.net.me.ip);
+                let server = incoming.authenticate_with(a.daemon.clone(), &app, &a.net);
                 Ok::<_, anyhow::Error>((server, client.join().unwrap()))
             })?;
             let (server, _client) = (server?, client?);
@@ -566,13 +671,48 @@ mod tests {
         }
 
         #[test]
+        fn a_stream_from_a_polled_listener_blocks_again() -> Result<()> {
+            // Apps poll a non-blocking listener so they can stop it. macOS
+            // and Windows pass that mode on to accepted streams, which would
+            // turn every wait for a frame into a busy loop.
+            blocks_again(|listener| Ok(listener.set_nonblocking(true)?))
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_stream_from_an_event_selected_listener_blocks_again() -> Result<()> {
+            use std::os::windows::io::AsRawSocket;
+
+            use windows_sys::Win32::Networking::WinSock::FD_ACCEPT;
+            use windows_sys::Win32::Networking::WinSock::WSACloseEvent;
+            use windows_sys::Win32::Networking::WinSock::WSACreateEvent;
+            use windows_sys::Win32::Networking::WinSock::WSAEventSelect;
+
+            // Apps that wait on several sources register the listener with
+            // WSAEventSelect. Accepted sockets inherit the registration, and
+            // Windows refuses to make them blocking until it is cleared.
+            // SAFETY: plain WinSock calls on a socket and an event this test
+            // owns; the event is closed after the listener is gone.
+            let event = unsafe { WSACreateEvent() };
+            assert_ne!(event, 0);
+            let result = blocks_again(|listener| {
+                let status =
+                    unsafe { WSAEventSelect(listener.as_raw_socket() as _, event, FD_ACCEPT as _) };
+                anyhow::ensure!(status == 0, "WSAEventSelect failed");
+                Ok(())
+            });
+            unsafe { WSACloseEvent(event) };
+            result
+        }
+
+        #[test]
         fn apps_keep_separate_namespaces() -> Result<()> {
             let Some((_dir, a, b, listener)) = pair()? else {
                 return Ok(());
             };
             let (server, client) = open(&a, &b, &listener, ("draft/1", "tags/1"));
-            fails(server, "mismatch");
-            fails(client, "mismatch");
+            fails(server, ErrorKind::AppMismatch);
+            fails(client, ErrorKind::AppMismatch);
             Ok(())
         }
 
@@ -586,13 +726,12 @@ mod tests {
             client.send(b"before")?;
             assert_eq!(server.receive()?, b"before");
             a.exclude("b")?;
-            assert!(server.check().is_err());
-            assert!(server.send(b"x").is_err());
+            assert_eq!(server.check().unwrap_err().kind(), ErrorKind::Excluded);
+            assert_eq!(server.send(b"x").unwrap_err().kind(), ErrorKind::Excluded);
             // The excluded side keeps nothing either: a frame already in
             // flight is read and then discarded by the check after the read.
             client.send(b"after")?;
-            let error = format!("{:#}", server.receive().unwrap_err());
-            assert!(error.contains("sync paused"), "{error}");
+            assert_eq!(server.receive().unwrap_err().kind(), ErrorKind::Excluded);
             // The peer's own policy is independent; it fails on transport.
             Ok(())
         }
@@ -609,8 +748,8 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(200));
                 a.exclude("b").unwrap();
                 client.send(b"late").unwrap();
-                let error = format!("{:#}", waiting.join().unwrap().unwrap_err());
-                assert!(error.contains("sync paused"), "{error}");
+                let error = waiting.join().unwrap().unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Excluded);
             });
             Ok(())
         }
@@ -622,15 +761,21 @@ mod tests {
             };
             Policy::update(&a.policy, |p| {
                 p.enabled = false;
-                Ok(())
+                Ok::<_, anyhow::Error>(())
             })?;
             let (server, _client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
-            fails(server, "not allowed");
+            fails(server, ErrorKind::SyncOff);
             fs::remove_file(&b.policy)?;
             assert!(!Policy::load(&b.policy)?.allows("home", "a"));
             fails(
-                Session::connect(&b.net, &b.net.peers[0], 1, "draft/1", &b.policy),
-                "not allowed",
+                b.app("draft/1").connect(&b.net, &b.net.peers[0], 1),
+                ErrorKind::NotPinned,
+            );
+            // A peer that is not in the network is refused before dialing.
+            let stranger = Device::new("z", "z", "127.0.0.9".parse()?, true);
+            fails(
+                b.app("draft/1").connect(&b.net, &stranger, 1),
+                ErrorKind::UnknownPeer,
             );
             Ok(())
         }
@@ -644,7 +789,7 @@ mod tests {
             a.daemon.whois.lock().unwrap().remove(&peer);
             fails(
                 open(&a, &b, &listener, ("draft/1", "draft/1")).0,
-                "whois failed",
+                ErrorKind::TailscaleUnavailable,
             );
             a.daemon
                 .whois
@@ -653,13 +798,13 @@ mod tests {
                 .insert(peer, whois("c", B, false));
             fails(
                 open(&a, &b, &listener, ("draft/1", "draft/1")).0,
-                "identity changed",
+                ErrorKind::PeerChanged,
             );
             let anonymous = json!({"Node":{"Name":"b.example.ts.net", "User":7, "MachineAuthorized":true, "Addresses":["127.0.0.2/32"]}});
             a.daemon.whois.lock().unwrap().insert(peer, anonymous);
             fails(
                 open(&a, &b, &listener, ("draft/1", "draft/1")).0,
-                "missing Tailscale StableID",
+                ErrorKind::PeerChanged,
             );
             // The connecting side checks the listener the same way.
             let Some((_dir, a, b, listener)) = pair()? else {
@@ -668,7 +813,7 @@ mod tests {
             b.daemon.whois.lock().unwrap().remove(&A.parse()?);
             fails(
                 open(&a, &b, &listener, ("draft/1", "draft/1")).1,
-                "whois failed",
+                ErrorKind::TailscaleUnavailable,
             );
             Ok(())
         }
@@ -682,9 +827,23 @@ mod tests {
             let (server, _client) = (server?, client?);
             server.check()?;
             a.daemon.status.lock().unwrap()["Peer"]["k"]["ID"] = json!("new-owner");
-            assert!(server.check().is_err());
+            assert_eq!(server.check().unwrap_err().kind(), ErrorKind::PeerChanged);
             a.daemon.status.lock().unwrap()["Peer"] = Value::Null;
-            assert!(server.check().is_err());
+            assert_eq!(server.check().unwrap_err().kind(), ErrorKind::PeerChanged);
+            // A whole account switch: both the status and this device's
+            // whois reply name the new tailnet.
+            a.daemon.status.lock().unwrap()["CurrentTailnet"]["StableID"] = json!("work");
+            assert_eq!(
+                server.check().unwrap_err().kind(),
+                ErrorKind::TailscaleUnavailable
+            );
+            let me: IpAddr = A.parse()?;
+            a.daemon.whois.lock().unwrap().get_mut(&me).unwrap()["Node"]["StableTailnetID"] =
+                json!("work");
+            assert_eq!(
+                server.check().unwrap_err().kind(),
+                ErrorKind::TailnetChanged
+            );
             Ok(())
         }
 
@@ -699,13 +858,13 @@ mod tests {
             std::thread::scope(|s| {
                 let server = s.spawn(|| a.accept(&listener, "draft/1"));
                 let _local = dial(&a.net, &me, port, TIMEOUT).unwrap();
-                fails(server.join().unwrap(), "unknown socket peer");
+                fails(server.join().unwrap(), ErrorKind::UnknownPeer);
             });
             // Another loopback address that no daemon vouches for.
             std::thread::scope(|s| {
                 let server = s.spawn(|| a.accept(&listener, "draft/1"));
                 let _local = connect_from("127.0.0.3".parse().unwrap(), (me.ip, port)).unwrap();
-                fails(server.join().unwrap(), "unknown socket peer");
+                fails(server.join().unwrap(), ErrorKind::UnknownPeer);
             });
             Ok(())
         }
@@ -720,7 +879,7 @@ mod tests {
             std::thread::scope(|s| {
                 let server = s.spawn(|| a.accept(&other, "draft/1"));
                 let _c = connect_from(b.net.me.ip, ("127.0.0.4".parse().unwrap(), port)).unwrap();
-                fails(server.join().unwrap(), "wrong local endpoint");
+                fails(server.join().unwrap(), ErrorKind::LocalIdentityChanged);
             });
             Ok(())
         }
@@ -731,7 +890,9 @@ mod tests {
                 return Ok(());
             };
             let port = listener.local_addr()?.port();
-            assert!(listen(&a.net, port).is_err());
+            let in_use = a.app("draft/1").listen(&a.net, port).unwrap_err();
+            assert_eq!(in_use.kind(), ErrorKind::AddressInUse);
+            assert!(in_use.is_listener());
             let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
             let (server, client) = (server?, client?);
             // Closing the server end first leaves its side in TIME_WAIT.
@@ -764,17 +925,8 @@ mod tests {
             // traffic still reaches a bound listener; verification rejects
             // it, see local_address_reuse_is_not_a_peer.) Needs only
             // 127.0.0.1, so it runs on a stock Mac too.
-            let me = Device {
-                id: "a".into(),
-                name: "a".into(),
-                ip: A.parse()?,
-                online: true,
-            };
-            let net = Network {
-                me: me.clone(),
-                peers: Vec::new(),
-                tailnet: "home".into(),
-            };
+            let me = Device::new("a", "a", A.parse()?, true);
+            let net = Network::new(me.clone(), Vec::new(), "home");
             let listener = listen(&net, 0)?;
             let stream = dial(&net, &me, listener.local_addr()?.port(), TIMEOUT)?;
             assert_eq!(stream.local_addr()?.ip(), me.ip);

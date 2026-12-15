@@ -16,11 +16,10 @@ use std::time::Instant;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
+use tailnet_sync::App;
 use tailnet_sync::MAX_FRAME;
 use tailnet_sync::Policy;
-use tailnet_sync::Session;
 use tailnet_sync::discover;
-use tailnet_sync::listen;
 
 const PORT: u16 = 49390;
 const APP: &str = "tailnet-sync-smoke/1";
@@ -28,22 +27,25 @@ const APP: &str = "tailnet-sync-smoke/1";
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dir = tempfile::tempdir()?;
-    let policy = dir.path().join("policy.json");
+    // TAILNET_SYNC_SMOKE_APP overrides the namespace, to check that two
+    // different namespaces refuse each other.
+    let name = std::env::var("TAILNET_SYNC_SMOKE_APP").unwrap_or_else(|_| APP.to_owned());
+    let app = App::new(name, dir.path().join("policy.json"))?;
     let net = discover()?;
-    Policy::update(&policy, |p| p.pin(&net.tailnet))?;
+    Policy::update(app.policy_path(), |p| p.pin(&net.tailnet))?;
     let os = std::env::consts::OS;
     match args.first().map(String::as_str) {
         Some("listen") => {
             let count: usize = args.get(1).map_or(Ok(1), |n| n.parse())?;
-            let listener = listen(&net, PORT)?;
+            let listener = app.listen(&net, PORT)?;
             println!("{os}: listening on port {PORT} for {count} session(s)");
             for _ in 0..count {
-                let (stream, _) = listener.accept()?;
+                let incoming = listener.accept()?;
                 let started = Instant::now();
-                let mut session = match Session::accept(stream, &net, APP, &policy) {
+                let mut session = match incoming.authenticate(&app, &net) {
                     Ok(session) => session,
                     Err(e) => {
-                        println!("{os}: refused a connection: {e:#}");
+                        println!("{os}: refused a connection ({:?}): {e}", e.kind());
                         continue;
                     }
                 };
@@ -67,7 +69,7 @@ fn main() -> Result<()> {
                 .find(|p| &p.name == name)
                 .with_context(|| format!("{name} is not an eligible peer"))?;
             let started = Instant::now();
-            let mut session = Session::connect(&net, peer, PORT, APP, &policy)?;
+            let mut session = app.connect(&net, peer, PORT)?;
             for size in [0, 5, 1024 * 1024, MAX_FRAME] {
                 let frame: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
                 session.send(&frame)?;
@@ -87,7 +89,7 @@ fn main() -> Result<()> {
                 .iter()
                 .find(|p| &p.name == name)
                 .with_context(|| format!("{name} is not an eligible peer"))?;
-            let mut session = Session::connect(&net, peer, PORT, APP, &policy)?;
+            let mut session = app.connect(&net, peer, PORT)?;
             let started = Instant::now();
             for _ in 0..10 {
                 session.check()?;

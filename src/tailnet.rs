@@ -15,8 +15,14 @@ use anyhow::Result;
 use anyhow::ensure;
 use serde_json::Value;
 
+use crate::error::Error;
+use crate::error::ErrorKind;
+use crate::error::Kind;
+use crate::error::require;
+
 /// One device as the local daemon reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Device {
     /// Tailscale's stable node ID. Use it for exclusions and receipts. It
     /// changes if the device logs out and back in.
@@ -32,7 +38,10 @@ pub struct Device {
 
 /// A snapshot of this device and its eligible peers. Discover again
 /// periodically; sessions compare every frame against a fresh daemon reply.
+/// Apps may narrow `peers` (for example in tests); sessions still verify
+/// every peer with the daemon.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Network {
     /// This device.
     pub me: Device,
@@ -42,20 +51,47 @@ pub struct Network {
     pub tailnet: String,
 }
 
+impl Device {
+    /// A device, for tests and app-side bookkeeping. Sessions never trust
+    /// it: they verify every peer with the daemon.
+    pub fn new(id: impl Into<String>, name: impl Into<String>, ip: IpAddr, online: bool) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            ip,
+            online,
+        }
+    }
+}
+
+impl Network {
+    /// A network snapshot, for tests. Sessions never trust it alone.
+    pub fn new(me: Device, peers: Vec<Device>, tailnet: impl Into<String>) -> Self {
+        Self {
+            me,
+            peers,
+            tailnet: tailnet.into(),
+        }
+    }
+}
+
 /// Discover candidates only. Verify the actual socket peer before exchanging
 /// data. Pin the stable tailnet ID with [`Policy::pin`](crate::Policy::pin)
 /// so an account switch pauses sync instead of syncing with another tailnet.
 /// Each call runs `tailscale status` and one `tailscale whois`: a listener
 /// should refresh on a timer or after a failed connection, not for every
 /// incoming connection.
-pub fn discover() -> Result<Network> {
-    discover_from(&Cli)
+/// Errors are [`TailscaleUnavailable`](ErrorKind::TailscaleUnavailable).
+pub fn discover() -> crate::Result<Network> {
+    discover_from(&Cli).or_kind(ErrorKind::TailscaleUnavailable)
 }
 
 /// Call with the connected socket's peer_addr().ip() on both sides. Repeat
 /// discovery so an account switch, IP reassignment or removal stops the sync.
-pub fn verify(network: &Network, ip: IpAddr) -> Result<Device> {
-    verify_from(&Cli, network, ip)
+/// Fails with `UnknownPeer`, `PeerChanged`, `LocalIdentityChanged`,
+/// `TailnetChanged` or `TailscaleUnavailable`.
+pub fn verify(network: &Network, ip: IpAddr) -> crate::Result<Device> {
+    verify_from(&Cli, network, ip).or_kind(ErrorKind::PeerChanged)
 }
 
 /// The source of identity facts. Production always uses [`Cli`]; tests
@@ -83,17 +119,21 @@ pub(crate) fn discover_from(daemon: &dyn Daemon) -> Result<Network> {
 
 pub(crate) fn verify_from(daemon: &dyn Daemon, network: &Network, ip: IpAddr) -> Result<Device> {
     // Refuse unknown addresses before spending daemon calls on them.
-    ensure!(
+    require!(
         network.peers.iter().any(|p| p.ip == ip),
+        UnknownPeer,
         "unknown socket peer"
     );
     verify_with(network, ip, &daemon.status()?, |ip| daemon.whois(ip))
 }
 
 fn cli(args: &[&str]) -> Result<Value> {
-    let program = tailscale().context("cannot find the tailscale command")?;
-    let stdout = run(&program, args, DAEMON_LIMIT)?;
-    serde_json::from_slice(&stdout).context("invalid Tailscale reply")
+    let reply = || -> Result<Value> {
+        let program = tailscale().context("cannot find the tailscale command")?;
+        let stdout = run(&program, args, DAEMON_LIMIT)?;
+        serde_json::from_slice(&stdout).context("invalid Tailscale reply")
+    };
+    reply().kind(ErrorKind::TailscaleUnavailable)
 }
 
 /// The Tailscale CLI: the first `tailscale` on `PATH`, then the standard
@@ -385,25 +425,33 @@ fn verify_with(
         .peers
         .iter()
         .find(|p| p.ip == ip)
-        .context("unknown socket peer")?;
-    let now = discover_with(status, &lookup)?;
-    ensure!(
-        now.tailnet == network.tailnet && now.me.id == network.me.id && now.me.ip == network.me.ip,
+        .ok_or_else(|| Error::new(ErrorKind::UnknownPeer, "unknown socket peer"))?;
+    let now = discover_with(status, &lookup).or_kind(ErrorKind::TailscaleUnavailable)?;
+    require!(
+        now.tailnet == network.tailnet,
+        TailnetChanged,
+        "Tailscale is on a different tailnet"
+    );
+    require!(
+        now.me.id == network.me.id && now.me.ip == network.me.ip,
+        LocalIdentityChanged,
         "local Tailscale identity changed"
     );
     let peer = now
         .peers
         .into_iter()
         .find(|p| p.ip == ip && p.id == before.id)
-        .context("socket peer changed")?;
+        .ok_or_else(|| Error::new(ErrorKind::PeerChanged, "socket peer changed"))?;
+    let reply = lookup(ip)?;
     check_identity(
-        &lookup(ip)?,
+        &reply,
         &peer,
         &now.tailnet,
         &suffix(status)?,
         owner(status)?,
         false,
-    )?;
+    )
+    .kind(ErrorKind::PeerChanged)?;
     Ok(peer)
 }
 

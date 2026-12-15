@@ -1,6 +1,6 @@
 # API 0.2 proposal
 
-Status: revision 2, after reviews by Dashtext and Heddly. Being implemented.
+Status: revision 2, after reviews by Dashtext and Heddly. Implemented in 0.2.0.
 0.2 is the API we intend to freeze for the pilot.
 
 Goals: a smaller and clearer surface, typed errors, a read-only status

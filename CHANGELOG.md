@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.2.0 — unreleased
+
+The API frozen for the pilot; see [docs/api-0.2.md](docs/api-0.2.md). No
+eligibility changes, and the session hello is byte for byte the 0.1 hello,
+so 0.1.x and 0.2 devices sync with each other.
+
+Breaking changes:
+
+- `App` holds the app string and policy path. `App::connect` replaces
+  `Session::connect`; `App::listen` replaces `listen` and returns a
+  `Listener`. Its `accept` and `try_accept` return an `Incoming` without any
+  Tailscale call; `Incoming::authenticate` replaces `Session::accept`.
+- Every function returns `tailnet_sync::Error`, with `kind()` giving an
+  `ErrorKind`. `?` in `anyhow` code keeps working. `Policy::update` keeps
+  the closure's own error type (`E: From<Error>`); a closure whose only
+  return is `Ok(..)` may need `Ok::<_, anyhow::Error>(..)`.
+- `Device`, `Network` and `Policy` are non-exhaustive: use `Device::new`,
+  `Network::new` and `Policy::default` instead of struct literals.
+- `Policy::save` (unlocked) is removed, and the `tailnet` and `policy`
+  module paths are private; everything is at the crate root.
+
+Added:
+
+- `App::status`: a read-only snapshot for sync screens, with no Tailscale
+  call and no writes.
+- `Policy::check` (why sync is not allowed), `exclude`, `include` and
+  `record_sync`. The last two remember a device's display name in the
+  policy's `names` map, which 0.1.7 reads and keeps.
+- The hello accepts an optional `version`. A later transport version gets
+  `VersionMismatch` ("update the other device") instead of a vague error.
+- `Listener` exposes its OS socket (`AsFd`/`AsRawFd`, `AsSocket`/
+  `AsRawSocket`). On Windows, authenticating clears a `WSAEventSelect`
+  registration the stream inherited before making it blocking.
+
 ## 0.1.7 — 2026-12-15
 
 No eligibility changes. One additive field.
