@@ -47,10 +47,11 @@ tailnet-sync = { git = "https://github.com/phren0logy/tailnet-sync", tag = "v0.1
   session at the next frame. A frame that arrives after an exclusion is
   discarded with an error.
 - **Sockets stay on Tailscale.** `listen` binds to this device's Tailscale
-  address; `Session::connect` connects from it. On Linux both sockets are
-  also bound (`SO_BINDTODEVICE`) to the interface that owns the address,
-  normally `tailscale0`, so a connection can never follow a LAN, second VPN
-  or CGNAT route that overlaps Tailscale's 100.64.0.0/10 range.
+  address; `Session::connect` connects from it. On Linux and macOS both
+  sockets are also bound to the interface that owns the address (normally
+  `tailscale0` or a `utun` device), and Windows keeps address-bound traffic
+  on the owning adapter by itself. So a connection can never follow a LAN,
+  second VPN or CGNAT route that overlaps Tailscale's 100.64.0.0/10 range.
 
 ## API
 
