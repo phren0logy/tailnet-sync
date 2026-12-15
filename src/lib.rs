@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 mod app;
+#[cfg(feature = "embedded")]
+pub mod embedded;
 mod error;
 mod policy;
 mod session;

@@ -1,0 +1,126 @@
+//! Prototype: an embedded Tailscale node exchanging frames with a desktop
+//! running the `exchange` example. This is the phone design, run on a
+//! desktop first.
+//!
+//!   cargo run --features embedded --example node -- connect <peer-name>
+//!   cargo run --features embedded --example node -- listen [count]
+//!
+//! The node keeps its state in `$TSN_STATE` (default
+//! `~/.local/state/tailnet-sync-node`) and joins the tailnet as
+//! `tailnet-sync-node`. The first run prints a login URL to open. Remove
+//! the device in the Tailscale admin console when done.
+use std::time::Duration;
+use std::time::Instant;
+
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::ensure;
+use tailnet_sync::App;
+use tailnet_sync::MAX_FRAME;
+use tailnet_sync::Policy;
+use tailnet_sync::embedded::Node;
+
+const PORT: u16 = 49390;
+const APP: &str = "tailnet-sync-smoke/1";
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let state = std::env::var_os("TSN_STATE").map_or_else(
+        || {
+            let home = std::env::var_os("HOME").expect("HOME");
+            std::path::PathBuf::from(home).join(".local/state/tailnet-sync-node")
+        },
+        Into::into,
+    );
+    let node = Node::start(&state, "tailnet-sync-node", false)?;
+    let started = Instant::now();
+    let mut shown = None;
+    loop {
+        let login = node.login()?;
+        if login.is_running() {
+            break;
+        }
+        if login.url.is_some() && login.url != shown {
+            println!("node: log in at {}", login.url.as_deref().unwrap());
+            shown = login.url.clone();
+        }
+        ensure!(
+            started.elapsed() < Duration::from_secs(600),
+            "not logged in after 10 minutes (state {})",
+            login.state
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // A running node can need a moment before its peers appear.
+    let net = loop {
+        let net = node.discover()?;
+        if !net.peers.is_empty() || started.elapsed() > Duration::from_secs(30) {
+            break net;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    println!(
+        "node: running as {} ({}), {} eligible peers: {}",
+        net.me.name,
+        net.me.ip,
+        net.peers.len(),
+        net.peers
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let dir = tempfile::tempdir()?;
+    let app = App::new(APP, dir.path().join("policy.json"))?;
+    Policy::update(app.policy_path(), |p| p.pin(&net.tailnet))?;
+    match args.first().map(String::as_str) {
+        Some("connect") => {
+            let name = args.get(1).context("connect needs a peer name")?;
+            let peer = net
+                .peers
+                .iter()
+                .find(|p| &p.name == name)
+                .with_context(|| format!("{name} is not an eligible peer"))?;
+            let started = Instant::now();
+            let mut session = node.connect(&app, &net, peer, PORT)?;
+            for size in [0, 5, 1024 * 1024, MAX_FRAME] {
+                let frame: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+                session.send(&frame)?;
+                ensure!(session.receive()? == frame, "echo of {size} bytes differs");
+            }
+            println!(
+                "node: 4 frames echoed by {} in {} ms",
+                session.peer().name,
+                started.elapsed().as_millis()
+            );
+        }
+        Some("listen") => {
+            let count: usize = args.get(1).map_or(Ok(1), |n| n.parse())?;
+            let listener = node.listen(PORT)?;
+            println!("node: listening on port {PORT} for {count} session(s)");
+            for _ in 0..count {
+                let incoming = listener.accept()?;
+                let started = Instant::now();
+                let mut session = match incoming.authenticate(&app, &net) {
+                    Ok(session) => session,
+                    Err(e) => {
+                        println!("node: refused a connection ({:?}): {e}", e.kind());
+                        continue;
+                    }
+                };
+                let mut frames = 0;
+                while let Ok(frame) = session.receive() {
+                    session.send(&frame)?;
+                    frames += 1;
+                }
+                println!(
+                    "node: echoed {frames} frames for {} in {} ms",
+                    session.peer().name,
+                    started.elapsed().as_millis()
+                );
+            }
+        }
+        _ => println!("usage: node connect <peer-name> | node listen [count]"),
+    }
+    Ok(())
+}

@@ -18,6 +18,7 @@ use crate::error::ErrorKind;
 use crate::error::Kind;
 use crate::error::Result;
 use crate::error::require;
+use crate::session::Link;
 use crate::session::TIMEOUT;
 use crate::socket;
 use crate::status;
@@ -94,21 +95,27 @@ impl App {
     /// Connect to `peer`, a member of `net.peers`, from this device's
     /// Tailscale address, and authenticate the session.
     pub fn connect(&self, net: &Network, peer: &Device, port: u16) -> Result<Session> {
-        require!(
-            net.peers.contains(peer),
-            UnknownPeer,
-            "the peer is not in this network"
-        );
-        Policy::load(&self.policy)?.check(&net.tailnet, &peer.id)?;
+        self.precheck(net, peer)?;
         let stream = socket::dial(net, peer, port, TIMEOUT).or_kind(ErrorKind::Connect)?;
         Session::open(
-            stream,
+            Link::tcp(stream),
             Arc::new(Cli),
             net,
             Some(&peer.id),
             &self.name,
             &self.policy,
         )
+    }
+
+    /// Refuse a peer outside the network, or one the policy does not
+    /// allow, before dialing.
+    pub(crate) fn precheck(&self, net: &Network, peer: &Device) -> Result<()> {
+        require!(
+            net.peers.contains(peer),
+            UnknownPeer,
+            "the peer is not in this network"
+        );
+        Policy::load(&self.policy)?.check(&net.tailnet, &peer.id)
     }
 
     /// A read-only snapshot for a sync screen, from the app's latest
@@ -151,7 +158,13 @@ impl Listener {
     pub fn try_accept(&self) -> Result<Option<Incoming>> {
         loop {
             match self.inner.accept() {
-                Ok((stream, addr)) => return Ok(Some(Incoming { stream, addr })),
+                Ok((stream, addr)) => {
+                    return Ok(Some(Incoming {
+                        pending: Pending::Tcp(stream),
+                        addr,
+                        daemon: Arc::new(Cli),
+                    }));
+                }
                 Err(e) if e.kind() == IoKind::Interrupted => {}
                 Err(e) if e.kind() == IoKind::WouldBlock => return Ok(None),
                 // A connection that was reset before we accepted it is that
@@ -214,8 +227,26 @@ impl std::os::windows::io::AsRawSocket for Listener {
 /// One accepted, not yet authenticated connection. Dropping it closes the
 /// connection.
 pub struct Incoming {
-    stream: TcpStream,
+    pending: Pending,
     addr: SocketAddr,
+    daemon: Arc<dyn Daemon>,
+}
+
+enum Pending {
+    Tcp(TcpStream),
+    #[cfg_attr(not(feature = "embedded"), allow(dead_code))]
+    Ready(Link),
+}
+
+impl Incoming {
+    #[cfg(feature = "embedded")]
+    pub(crate) fn embedded(link: Link, addr: SocketAddr, daemon: Arc<dyn Daemon>) -> Self {
+        Self {
+            pending: Pending::Ready(link),
+            addr,
+            daemon,
+        }
+    }
 }
 
 impl Incoming {
@@ -236,7 +267,8 @@ impl Incoming {
     /// frame deadline for the peer, so call it off any thread that must
     /// stay responsive. An error concerns this connection only.
     pub fn authenticate(self, app: &App, net: &Network) -> Result<Session> {
-        self.authenticate_with(Arc::new(Cli), app, net)
+        let daemon = self.daemon.clone();
+        self.authenticate_with(daemon, app, net)
     }
 
     pub(crate) fn authenticate_with(
@@ -245,7 +277,11 @@ impl Incoming {
         app: &App,
         net: &Network,
     ) -> Result<Session> {
-        Session::open(self.stream, daemon, net, None, &app.name, &app.policy)
+        let link = match self.pending {
+            Pending::Tcp(stream) => Link::tcp(stream),
+            Pending::Ready(link) => Ok(link),
+        };
+        Session::open(link, daemon, net, None, &app.name, &app.policy)
     }
 }
 

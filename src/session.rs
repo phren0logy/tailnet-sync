@@ -5,6 +5,7 @@ use std::fs;
 use std::io::ErrorKind as IoKind;
 use std::io::Read;
 use std::io::Write;
+use std::net::IpAddr;
 #[cfg(test)]
 use std::net::SocketAddr;
 use std::net::TcpStream;
@@ -86,6 +87,66 @@ impl Hello {
     }
 }
 
+/// A connection a session can run over: a TCP socket for the system
+/// Tailscale daemon, or a local socket bridged to an embedded node.
+pub(crate) trait Stream: Read + Write + Send {
+    fn set_read_timeout(&self, limit: Option<Duration>) -> std::io::Result<()>;
+    fn set_write_timeout(&self, limit: Option<Duration>) -> std::io::Result<()>;
+    #[cfg(test)]
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+impl Stream for TcpStream {
+    fn set_read_timeout(&self, limit: Option<Duration>) -> std::io::Result<()> {
+        TcpStream::set_read_timeout(self, limit)
+    }
+    fn set_write_timeout(&self, limit: Option<Duration>) -> std::io::Result<()> {
+        TcpStream::set_write_timeout(self, limit)
+    }
+    #[cfg(test)]
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[cfg(unix)]
+impl Stream for std::os::unix::net::UnixStream {
+    fn set_read_timeout(&self, limit: Option<Duration>) -> std::io::Result<()> {
+        std::os::unix::net::UnixStream::set_read_timeout(self, limit)
+    }
+    fn set_write_timeout(&self, limit: Option<Duration>) -> std::io::Result<()> {
+        std::os::unix::net::UnixStream::set_write_timeout(self, limit)
+    }
+    #[cfg(test)]
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// An accepted or dialed connection before authentication: the stream and
+/// the tailnet addresses at each end.
+pub(crate) struct Link {
+    pub(crate) stream: Box<dyn Stream>,
+    pub(crate) local: IpAddr,
+    pub(crate) remote: IpAddr,
+}
+
+impl Link {
+    /// Prepare a TCP stream: blocking mode for the frame deadlines, no
+    /// delayed ACKs, and the addresses the kernel reports.
+    pub(crate) fn tcp(stream: TcpStream) -> std::io::Result<Self> {
+        blocking(&stream)?;
+        // The length prefix and payload are separate writes; without this,
+        // small frames can wait for a delayed ACK (about 40 ms).
+        stream.set_nodelay(true)?;
+        Ok(Self {
+            local: stream.local_addr()?.ip(),
+            remote: stream.peer_addr()?.ip(),
+            stream: Box::new(stream),
+        })
+    }
+}
+
 fn remaining(end: Instant) -> Result<Duration> {
     end.checked_duration_since(Instant::now())
         .filter(|v| !v.is_zero())
@@ -109,7 +170,7 @@ fn retry(mut call: impl FnMut() -> std::io::Result<usize>) -> Result<Option<usiz
     }
 }
 
-fn write(stream: &mut TcpStream, data: &[u8], limit: usize) -> Result<()> {
+fn write(stream: &mut dyn Stream, data: &[u8], limit: usize) -> Result<()> {
     require!(data.len() <= limit, InvalidFrame, "oversized frame");
     let end = Instant::now() + TIMEOUT;
     for mut bytes in [&(data.len() as u32).to_be_bytes()[..], data] {
@@ -127,7 +188,7 @@ fn write(stream: &mut TcpStream, data: &[u8], limit: usize) -> Result<()> {
     Ok(())
 }
 
-fn read(stream: &mut TcpStream, limit: usize) -> Result<Vec<u8>> {
+fn read(stream: &mut dyn Stream, limit: usize) -> Result<Vec<u8>> {
     let end = Instant::now() + TIMEOUT;
     let mut fill = |mut bytes: &mut [u8]| -> Result<()> {
         while !bytes.is_empty() {
@@ -193,7 +254,8 @@ fn blocking(stream: &TcpStream) -> std::io::Result<()> {
 /// Open one with [`App::connect`](crate::App::connect) or
 /// [`Incoming::authenticate`](crate::Incoming::authenticate).
 pub struct Session {
-    stream: TcpStream,
+    stream: Box<dyn Stream>,
+    remote: IpAddr,
     network: Network,
     peer: Device,
     policy: PathBuf,
@@ -202,7 +264,7 @@ pub struct Session {
 
 impl Session {
     pub(crate) fn open(
-        mut stream: TcpStream,
+        link: std::io::Result<Link>,
         daemon: Arc<dyn Daemon>,
         net: &Network,
         expected: Option<&str>,
@@ -211,18 +273,17 @@ impl Session {
     ) -> crate::Result<Self> {
         let session = || -> Result<Self> {
             require!(!app.is_empty(), InvalidArgument, "missing app name");
-            blocking(&stream).kind(ErrorKind::Interrupted)?;
-            // The length prefix and payload are separate writes; without
-            // this, small frames can wait for a delayed ACK (about 40 ms).
-            stream.set_nodelay(true).kind(ErrorKind::Interrupted)?;
-            let local = stream.local_addr().kind(ErrorKind::Interrupted)?;
+            let Link {
+                mut stream,
+                local,
+                remote,
+            } = link.kind(ErrorKind::Interrupted)?;
             require!(
-                local.ip() == net.me.ip,
+                local == net.me.ip,
                 LocalIdentityChanged,
                 "wrong local endpoint"
             );
-            let remote = stream.peer_addr().kind(ErrorKind::Interrupted)?;
-            let peer = verify_from(daemon.as_ref(), net, remote.ip())?;
+            let peer = verify_from(daemon.as_ref(), net, remote)?;
             require!(
                 expected.is_none_or(|id| id == peer.id),
                 PeerChanged,
@@ -237,10 +298,11 @@ impl Session {
                 version: None,
             };
             let bytes = serde_json::to_vec(&hello).context("encode hello")?;
-            write(&mut stream, &bytes, MAX_HELLO)?;
-            hello.check(&read(&mut stream, MAX_HELLO)?)?;
+            write(stream.as_mut(), &bytes, MAX_HELLO)?;
+            hello.check(&read(stream.as_mut(), MAX_HELLO)?)?;
             Ok(Self {
                 stream,
+                remote,
                 network: net.clone(),
                 peer,
                 policy: path.to_owned(),
@@ -264,8 +326,7 @@ impl Session {
     /// runs `tailscale status` and two `tailscale whois` lookups.
     pub fn check(&self) -> crate::Result<()> {
         let check = || -> Result<()> {
-            let remote = self.stream.peer_addr().kind(ErrorKind::Interrupted)?;
-            let peer = verify_from(self.daemon.as_ref(), &self.network, remote.ip())?;
+            let peer = verify_from(self.daemon.as_ref(), &self.network, self.remote)?;
             require!(peer.id == self.peer.id, PeerChanged, "peer changed");
             Policy::load(&self.policy)?.check(&self.network.tailnet, &self.peer.id)?;
             Ok(())
@@ -276,7 +337,7 @@ impl Session {
     /// Check, then send one frame.
     pub fn send(&mut self, data: &[u8]) -> crate::Result<()> {
         self.check()?;
-        write(&mut self.stream, data, MAX_FRAME).or_kind(ErrorKind::Interrupted)
+        write(self.stream.as_mut(), data, MAX_FRAME).or_kind(ErrorKind::Interrupted)
     }
 
     /// Receive one frame, then check. A frame that arrives after the peer
@@ -285,7 +346,7 @@ impl Session {
     /// read: it would only fail sooner, at the cost of a second daemon
     /// round per frame.)
     pub fn receive(&mut self) -> crate::Result<Vec<u8>> {
-        let data = read(&mut self.stream, MAX_FRAME).or_kind(ErrorKind::Interrupted)?;
+        let data = read(self.stream.as_mut(), MAX_FRAME).or_kind(ErrorKind::Interrupted)?;
         self.check()?;
         Ok(data)
     }
@@ -529,7 +590,7 @@ mod tests {
             fn accept(&self, listener: &TcpListener, app: &str) -> crate::Result<Session> {
                 let stream = listener.accept().or_kind(ErrorKind::Listener)?.0;
                 Session::open(
-                    stream,
+                    Link::tcp(stream),
                     self.daemon.clone(),
                     &self.net,
                     None,
@@ -543,7 +604,7 @@ mod tests {
                     .or_kind(ErrorKind::Connect)?;
                 let id = self.net.peers[0].id.clone();
                 Session::open(
-                    stream,
+                    Link::tcp(stream),
                     self.daemon.clone(),
                     &self.net,
                     Some(&id),
@@ -662,7 +723,8 @@ mod tests {
                 Ok::<_, anyhow::Error>((server, client.join().unwrap()))
             })?;
             let (server, _client) = (server?, client?);
-            let mut probe = server.stream.try_clone()?;
+            let tcp = server.stream.as_any().downcast_ref::<TcpStream>().unwrap();
+            let mut probe = tcp.try_clone()?;
             probe.set_read_timeout(Some(Duration::from_millis(100)))?;
             let started = Instant::now();
             assert!(probe.read(&mut [0; 1]).is_err());
@@ -703,6 +765,69 @@ mod tests {
             });
             unsafe { WSACloseEvent(event) };
             result
+        }
+
+        /// Sessions over a local socket pair, as an embedded node hands
+        /// them over. Needs no network and no loopback aliases.
+        #[cfg(unix)]
+        #[test]
+        fn sessions_run_over_bridged_local_sockets() -> Result<()> {
+            use std::os::unix::net::UnixStream;
+            let dir = tempfile::tempdir()?;
+            let a = Side::new(dir.path(), ("a", A), ("b", B))?;
+            let b = Side::new(dir.path(), ("b", B), ("a", A))?;
+            let link = |stream: UnixStream, local: &str, remote: &str| -> std::io::Result<Link> {
+                Ok(Link {
+                    stream: Box::new(stream),
+                    local: local.parse().unwrap(),
+                    remote: remote.parse().unwrap(),
+                })
+            };
+            let (left, right) = UnixStream::pair()?;
+            let (server, client) = std::thread::scope(|s| {
+                let server = s.spawn(|| {
+                    Session::open(
+                        link(left, A, B),
+                        a.daemon.clone(),
+                        &a.net,
+                        None,
+                        "draft/1",
+                        &a.policy,
+                    )
+                });
+                let client = Session::open(
+                    link(right, B, A),
+                    b.daemon.clone(),
+                    &b.net,
+                    Some("a"),
+                    "draft/1",
+                    &b.policy,
+                );
+                (server.join().unwrap(), client)
+            });
+            let (mut server, mut client) = (server?, client?);
+            assert_eq!(server.peer().id, "b");
+            let big = vec![3; MAX_FRAME];
+            std::thread::scope(|s| {
+                let sender = s.spawn(|| client.send(&big));
+                assert_eq!(server.receive().unwrap(), big);
+                sender.join().unwrap()
+            })?;
+            // Checks still run against the recorded peer address.
+            a.exclude("b")?;
+            assert_eq!(server.check().unwrap_err().kind(), ErrorKind::Excluded);
+            // A link claiming the wrong local address is refused.
+            let (left, _right) = UnixStream::pair()?;
+            let wrong = Session::open(
+                link(left, B, B),
+                a.daemon.clone(),
+                &a.net,
+                None,
+                "draft/1",
+                &a.policy,
+            );
+            assert_eq!(wrong.err().unwrap().kind(), ErrorKind::LocalIdentityChanged);
+            Ok(())
         }
 
         #[test]

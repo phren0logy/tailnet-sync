@@ -12,6 +12,11 @@ readme = "README.md"
 keywords = ["tailscale", "sync", "tailnet"]
 publish = false
 
+[features]
+# Experimental: run an embedded Tailscale node in the app (for phones and
+# userspace networking). Needs Go to build. Not part of the 0.2 API freeze.
+embedded = []
+
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
@@ -24,3 +29,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
+[[example]]
+name = "node"
+required-features = ["embedded"]
