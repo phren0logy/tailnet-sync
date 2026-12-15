@@ -46,7 +46,10 @@ struct ContentView: View {
         .task { await startNode() }
     }
 
-    private func note(_ s: String) { log.append(s) }
+    private func note(_ s: String) {
+        log.append(s)
+        print("probe: \(s)")
+    }
 
     private func run(_ what: String, _ body: @escaping () throws -> String) {
         busy = true
@@ -73,8 +76,11 @@ struct ContentView: View {
         // Poll until logged in, then list peers.
         while true {
             if let l = try? await Task.detached(operation: { try Probe.login() }).value {
+                if l.state != state { note("state \(l.state)") }
                 state = l.state
-                loginURL = l.running ? nil : l.url
+                let url = l.running ? nil : l.url
+                if let url, url != loginURL { note("log in at \(url.absoluteString)") }
+                loginURL = url
                 if l.running { break }
             }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -83,6 +89,14 @@ struct ContentView: View {
             refresh()
             if !peers.isEmpty { break }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        note("running as \(me), peers: \(peers.map(\.name).joined(separator: ", "))")
+        // For unattended tests: TSP_CONNECT=<peer> or TSP_LISTEN=1 at launch.
+        let env = ProcessInfo.processInfo.environment
+        if let peer = env["TSP_CONNECT"] {
+            run("connect \(peer)") { try Probe.connect(peer) }
+        } else if env["TSP_LISTEN"] != nil {
+            run("listen") { try Probe.listenOnce() }
         }
     }
 
