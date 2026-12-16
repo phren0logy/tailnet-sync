@@ -266,4 +266,4 @@ their synthetic two-device tests on the exact revision.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/phren0logy/tailnet-sync/blob/main/LICENSE).

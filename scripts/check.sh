@@ -18,6 +18,7 @@ step "clippy"
 cargo clippy --locked --all-targets
 step "tests (synthetic, loopback only)"
 cargo test --locked
+cargo test --locked --example exchange
 
 run() {
   local image=$1; shift
