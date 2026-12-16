@@ -17,6 +17,7 @@ use tailnet_sync::MAX_FRAME;
 use tailnet_sync::Network;
 use tailnet_sync::Policy;
 use tailnet_sync::embedded::Node;
+use tailnet_sync::embedded::NodeState;
 
 const PORT: u16 = 49390;
 const APP: &str = "tailnet-sync-smoke/1";
@@ -78,10 +79,48 @@ pub unsafe extern "C" fn tsp_start(dir: *const c_char, hostname: *const c_char) 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn tsp_login() -> *mut c_char {
+pub extern "C" fn tsp_state() -> *mut c_char {
     reply((|| {
-        let login = probe()?.node.login()?;
-        Ok(json!({ "state": login.state, "url": login.url, "running": login.is_running() }))
+        let state = probe()?.node.state()?;
+        let (name, url) = match &state {
+            NodeState::Starting => ("starting", None),
+            NodeState::NeedsLogin { url } => ("needs login", url.clone()),
+            NodeState::NeedsApproval => ("needs approval", None),
+            NodeState::Ready => ("ready", None),
+            NodeState::Offline => ("offline", None),
+            _ => ("unknown", None),
+        };
+        Ok(json!({ "state": name, "url": url, "ready": state.is_ready() }))
+    })())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsp_interrupt() {
+    if let Some(probe) = PROBE.get() {
+        probe.node.interrupt();
+    }
+}
+
+/// # Safety
+/// `peer` and `note` are NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsp_send_note(peer: *const c_char, note: *const c_char) -> *mut c_char {
+    reply((|| {
+        let name = arg(peer)?;
+        let note = arg(note)?;
+        let probe = probe()?;
+        let net = probe.node.discover()?;
+        let peer = net
+            .peers
+            .iter()
+            .find(|p| p.name == name)
+            .with_context(|| format!("{name} is not an eligible peer"))?;
+        let app = app(probe, &net)?;
+        let started = Instant::now();
+        let mut session = probe.node.connect(&app, &net, peer, PORT)?;
+        session.send(note.as_bytes())?;
+        ensure!(session.receive()? == note.as_bytes(), "the echo differs");
+        Ok(json!({ "peer": session.peer().name, "ms": started.elapsed().as_millis() as u64 }))
     })())
 }
 

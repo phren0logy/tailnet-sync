@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (branch `phone-proto`)
+
+Experimental, outside the 0.2 freeze: the `embedded` feature, a Tailscale
+node inside the app for phones. `Node` (start, state, discover, connect,
+listen, interrupt), `NodeListener`, `NodeState`. The `node` example and
+the `ios/` test app use it. No change to the 0.2 API or the hello.
+
 ## 0.2.0 — 2026-12-15
 
 The API frozen for the pilot; see [docs/api-0.2.md](docs/api-0.2.md). No

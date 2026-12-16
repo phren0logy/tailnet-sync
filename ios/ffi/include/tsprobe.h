@@ -8,8 +8,14 @@
 
 // Start the embedded node, keeping its state in `dir`. Once per process.
 char *tsp_start(const char *dir, const char *hostname);
-// {"ok": {"state": "...", "url": "..." or null, "running": bool}}
-char *tsp_login(void);
+// {"ok": {"state": "starting|needs login|needs approval|ready|offline",
+//         "url": "..." or null, "ready": bool}}
+char *tsp_state(void);
+// End pending connects, accepts and sessions at once (before suspension).
+void tsp_interrupt(void);
+// Send one small note to the peer's `exchange` listener and wait for its
+// echo. {"ok": {"peer": "...", "ms": n}}
+char *tsp_send_note(const char *peer, const char *note);
 // {"ok": {"me": {...}, "peers": [{"id","name","ip","online"}], "tailnet": "..."}}
 char *tsp_discover(void);
 // Connect to the named peer's `exchange` listener and echo four frames.

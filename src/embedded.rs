@@ -21,6 +21,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use anyhow::Context;
@@ -41,16 +42,38 @@ use crate::session::TIMEOUT;
 use crate::tailnet::Daemon;
 use crate::tailnet::discover_from;
 
+// Every call that can fail takes a buffer for its error text, so
+// concurrent calls never see each other's errors.
 unsafe extern "C" {
-    fn tsn_error() -> *mut c_char;
     fn tsn_free(p: *mut c_char);
-    fn tsn_start(dir: *const c_char, hostname: *const c_char, ephemeral: c_int) -> c_int;
-    fn tsn_status() -> *mut c_char;
-    fn tsn_whois(addr: *const c_char) -> *mut c_char;
-    fn tsn_dial(addr: *const c_char, timeout_ms: c_int, local: *mut c_char, size: c_int) -> c_int;
-    fn tsn_listen(port: c_int) -> c_int;
-    fn tsn_accept(id: c_int, remote: *mut c_char, local: *mut c_char, size: c_int) -> c_int;
+    fn tsn_start(
+        dir: *const c_char,
+        hostname: *const c_char,
+        ephemeral: c_int,
+        err: *mut c_char,
+        size: c_int,
+    ) -> c_int;
+    fn tsn_status(err: *mut c_char, size: c_int) -> *mut c_char;
+    fn tsn_whois(addr: *const c_char, err: *mut c_char, size: c_int) -> *mut c_char;
+    fn tsn_dial(
+        addr: *const c_char,
+        timeout_ms: c_int,
+        local: *mut c_char,
+        size: c_int,
+        err: *mut c_char,
+        err_size: c_int,
+    ) -> c_int;
+    fn tsn_listen(port: c_int, err: *mut c_char, size: c_int) -> c_int;
+    fn tsn_accept(
+        id: c_int,
+        remote: *mut c_char,
+        local: *mut c_char,
+        size: c_int,
+        err: *mut c_char,
+        err_size: c_int,
+    ) -> c_int;
     fn tsn_close_listener(id: c_int);
+    fn tsn_interrupt();
 }
 
 /// Room for "[ipv6]:port" and a NUL.
@@ -58,23 +81,35 @@ const ADDRESS: usize = 64;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 
-fn last_error() -> String {
-    // SAFETY: tsn_error returns a new C string that we free once.
-    unsafe {
-        let p = tsn_error();
-        if p.is_null() {
-            return "embedded node error".into();
+/// A buffer the shim writes one call's error text into.
+struct ErrorText([u8; 512]);
+
+impl ErrorText {
+    fn new() -> Self {
+        Self([0; 512])
+    }
+
+    fn ptr(&mut self) -> *mut c_char {
+        self.0.as_mut_ptr().cast()
+    }
+
+    fn size(&self) -> c_int {
+        self.0.len() as c_int
+    }
+
+    fn text(&self) -> String {
+        let end = self.0.iter().position(|&b| b == 0).unwrap_or(self.0.len());
+        match String::from_utf8_lossy(&self.0[..end]) {
+            t if t.is_empty() => "embedded node error".into(),
+            t => t.into_owned(),
         }
-        let text = CStr::from_ptr(p).to_string_lossy().into_owned();
-        tsn_free(p);
-        text
     }
 }
 
 /// Copy and free a string returned by the shim; NULL means failure.
-fn take(p: *mut c_char) -> anyhow::Result<String> {
+fn take(p: *mut c_char, err: &ErrorText) -> anyhow::Result<String> {
     if p.is_null() {
-        anyhow::bail!("{}", last_error());
+        anyhow::bail!("{}", err.text());
     }
     // SAFETY: p is a non-null C string from the shim, freed exactly once.
     unsafe {
@@ -92,12 +127,33 @@ fn text(buf: &[u8]) -> anyhow::Result<SocketAddr> {
 }
 
 /// The embedded node as the identity source, in place of the CLI.
-struct Embedded;
+struct Embedded {
+    /// Counts interrupts, so a failure that follows one is reported as
+    /// [`ErrorKind::Interrupted`].
+    interrupts: AtomicU64,
+}
+
+impl Embedded {
+    fn interrupts(&self) -> u64 {
+        self.interrupts.load(Ordering::SeqCst)
+    }
+
+    /// The kind for a failed call that started at interrupt count `before`.
+    fn failure(&self, before: u64, otherwise: ErrorKind) -> ErrorKind {
+        if self.interrupts() == before {
+            otherwise
+        } else {
+            ErrorKind::Interrupted
+        }
+    }
+}
 
 impl Daemon for Embedded {
     fn status(&self) -> anyhow::Result<Value> {
-        // SAFETY: no arguments; the result is checked by take.
-        let json = take(unsafe { tsn_status() }).kind(ErrorKind::TailscaleUnavailable)?;
+        let mut err = ErrorText::new();
+        // SAFETY: err outlives the call; its size is passed.
+        let p = unsafe { tsn_status(err.ptr(), err.size()) };
+        let json = take(p, &err).kind(ErrorKind::TailscaleUnavailable)?;
         serde_json::from_str(&json)
             .context("invalid node status")
             .kind(ErrorKind::TailscaleUnavailable)
@@ -105,31 +161,57 @@ impl Daemon for Embedded {
 
     fn whois(&self, ip: IpAddr) -> anyhow::Result<Value> {
         let addr = CString::new(ip.to_string())?;
-        // SAFETY: addr outlives the call; the result is checked by take.
-        let json =
-            take(unsafe { tsn_whois(addr.as_ptr()) }).kind(ErrorKind::TailscaleUnavailable)?;
+        let mut err = ErrorText::new();
+        // SAFETY: addr and err outlive the call; err's size is passed.
+        let p = unsafe { tsn_whois(addr.as_ptr(), err.ptr(), err.size()) };
+        let json = take(p, &err).kind(ErrorKind::TailscaleUnavailable)?;
         serde_json::from_str(&json)
             .context("invalid node whois reply")
             .kind(ErrorKind::TailscaleUnavailable)
     }
 }
 
-/// Where the node is in logging in.
+/// What the node is doing, for the app to show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Login {
-    /// Tailscale's backend state, such as `NeedsLogin`, `Starting` or
-    /// `Running`.
-    pub state: String,
-    /// The page the user must open to log this node in, while one is
-    /// pending.
-    pub url: Option<String>,
+pub enum NodeState {
+    /// Starting up or reconnecting. Wait.
+    Starting,
+    /// The user must log this node in by opening `url` (once Tailscale has
+    /// made one; until then it is `None`).
+    NeedsLogin {
+        /// The Tailscale login page for this node.
+        url: Option<String>,
+    },
+    /// Logged in, but a tailnet admin must approve the device.
+    NeedsApproval,
+    /// Logged in and connected to Tailscale. Peers may still be offline.
+    Ready,
+    /// Logged in but not connected to Tailscale, for example with no
+    /// network. Peers are probably unreachable; try again later.
+    Offline,
 }
 
-impl Login {
-    /// The node is logged in and connected.
-    pub fn is_running(&self) -> bool {
-        self.state == "Running"
+impl NodeState {
+    /// The node can discover peers and make connections.
+    pub fn is_ready(&self) -> bool {
+        *self == Self::Ready
+    }
+
+    fn from_status(status: &Value) -> Self {
+        match status["BackendState"].as_str().unwrap_or("") {
+            "NeedsLogin" => Self::NeedsLogin {
+                url: status["AuthURL"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            },
+            "NeedsMachineAuth" => Self::NeedsApproval,
+            "Running" if status["Self"]["Online"].as_bool() == Some(false) => Self::Offline,
+            "Running" => Self::Ready,
+            "Stopped" => Self::Offline,
+            _ => Self::Starting,
+        }
     }
 }
 
@@ -154,32 +236,48 @@ impl Node {
             std::fs::create_dir_all(dir)?;
             let dir = CString::new(dir.to_str().context("the state path must be UTF-8")?)?;
             let hostname = CString::new(hostname)?;
-            // SAFETY: both strings outlive the call.
-            let status =
-                unsafe { tsn_start(dir.as_ptr(), hostname.as_ptr(), c_int::from(ephemeral)) };
-            anyhow::ensure!(status == 0, "{}", last_error());
+            let mut err = ErrorText::new();
+            // SAFETY: the strings and err outlive the call; err's size is passed.
+            let status = unsafe {
+                tsn_start(
+                    dir.as_ptr(),
+                    hostname.as_ptr(),
+                    c_int::from(ephemeral),
+                    err.ptr(),
+                    err.size(),
+                )
+            };
+            anyhow::ensure!(status == 0, "{}", err.text());
             Ok(())
         };
         start().or_kind(ErrorKind::TailscaleUnavailable)?;
         Ok(Self {
-            daemon: Arc::new(Embedded),
+            daemon: Arc::new(Embedded {
+                interrupts: AtomicU64::new(0),
+            }),
         })
     }
 
-    /// The login state and, while a login is pending, its URL.
-    pub fn login(&self) -> Result<Login> {
+    /// What the node is doing: starting, waiting for a login (with its
+    /// URL), ready, or offline. Poll it to drive the app's sync status.
+    pub fn state(&self) -> Result<NodeState> {
         let status = self
             .daemon
             .status()
             .or_kind(ErrorKind::TailscaleUnavailable)?;
-        let url = status["AuthURL"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        Ok(Login {
-            state: status["BackendState"].as_str().unwrap_or("").to_owned(),
-            url,
-        })
+        Ok(NodeState::from_status(&status))
+    }
+
+    /// End everything in flight at once, from any thread: pending
+    /// [`connect`](Self::connect) and [`accept`](NodeListener::accept)
+    /// calls and open sessions fail promptly with
+    /// [`ErrorKind::Interrupted`], and every listener is closed. The node
+    /// keeps running. Call it when the app is about to be suspended, then
+    /// [`listen`](Self::listen) again when it returns.
+    pub fn interrupt(&self) {
+        self.daemon.interrupts.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: no arguments.
+        unsafe { tsn_interrupt() };
     }
 
     /// This node and its eligible peers, like [`discover`](crate::discover).
@@ -191,20 +289,24 @@ impl Node {
     /// like [`App::connect`].
     pub fn connect(&self, app: &App, net: &Network, peer: &Device, port: u16) -> Result<Session> {
         app.precheck(net, peer)?;
+        let before = self.daemon.interrupts();
         let dial = || -> anyhow::Result<Link> {
             let addr = CString::new(SocketAddr::new(peer.ip, port).to_string())?;
             let mut local = [0u8; ADDRESS];
+            let mut err = ErrorText::new();
             let timeout = c_int::try_from(TIMEOUT.as_millis()).unwrap_or(c_int::MAX);
-            // SAFETY: addr and local outlive the call; local's size is passed.
+            // SAFETY: the buffers outlive the call; their sizes are passed.
             let fd = unsafe {
                 tsn_dial(
                     addr.as_ptr(),
                     timeout,
                     local.as_mut_ptr().cast(),
                     ADDRESS as c_int,
+                    err.ptr(),
+                    err.size(),
                 )
             };
-            anyhow::ensure!(fd >= 0, "{}", last_error());
+            anyhow::ensure!(fd >= 0, "{}", err.text());
             // SAFETY: the shim hands over a new socket descriptor we now own.
             let stream = unsafe { UnixStream::from_raw_fd(fd) };
             Ok(Link {
@@ -213,9 +315,10 @@ impl Node {
                 remote: peer.ip,
             })
         };
-        let link = dial()
-            .kind(ErrorKind::Connect)
-            .or_kind(ErrorKind::Connect)?;
+        let dialed = dial();
+        // Checked after the dial, so an interrupt during it counts.
+        let kind = self.daemon.failure(before, ErrorKind::Connect);
+        let link = dialed.kind(kind).or_kind(kind)?;
         Session::open(
             Ok(link),
             self.daemon.clone(),
@@ -228,13 +331,15 @@ impl Node {
 
     /// Listen on `port` on this node's tailnet address.
     pub fn listen(&self, port: u16) -> Result<NodeListener> {
-        // SAFETY: plain integer argument.
-        let id = unsafe { tsn_listen(c_int::from(port)) };
+        let mut err = ErrorText::new();
+        // SAFETY: err outlives the call; its size is passed.
+        let id = unsafe { tsn_listen(c_int::from(port), err.ptr(), err.size()) };
         if id < 0 {
-            return Err(Error::new(ErrorKind::Bind, last_error()));
+            return Err(Error::new(ErrorKind::Bind, err.text()));
         }
         Ok(NodeListener {
             id,
+            interrupts: self.daemon.interrupts(),
             daemon: self.daemon.clone(),
         })
     }
@@ -243,26 +348,34 @@ impl Node {
 /// A listener on the embedded node, from [`Node::listen`].
 pub struct NodeListener {
     id: c_int,
+    /// The interrupt count when it was made; any interrupt since closed it.
+    interrupts: u64,
     daemon: Arc<Embedded>,
 }
 
 impl NodeListener {
     /// Wait for the next connection. Authenticate it with
-    /// [`Incoming::authenticate`]. An error means the listener failed.
+    /// [`Incoming::authenticate`]. An error means the listener failed, or
+    /// [`Node::interrupt`] closed it ([`ErrorKind::Interrupted`]); either
+    /// way, listen again.
     pub fn accept(&self) -> Result<Incoming> {
         let mut remote = [0u8; ADDRESS];
         let mut local = [0u8; ADDRESS];
-        // SAFETY: both buffers outlive the call; their size is passed.
+        let mut err = ErrorText::new();
+        // SAFETY: the buffers outlive the call; their sizes are passed.
         let fd = unsafe {
             tsn_accept(
                 self.id,
                 remote.as_mut_ptr().cast(),
                 local.as_mut_ptr().cast(),
                 ADDRESS as c_int,
+                err.ptr(),
+                err.size(),
             )
         };
         if fd < 0 {
-            return Err(Error::new(ErrorKind::Listener, last_error()));
+            let kind = self.daemon.failure(self.interrupts, ErrorKind::Listener);
+            return Err(Error::new(kind, err.text()));
         }
         // SAFETY: the shim hands over a new socket descriptor we now own.
         let stream = unsafe { UnixStream::from_raw_fd(fd) };
@@ -282,5 +395,71 @@ impl Drop for NodeListener {
     fn drop(&mut self) {
         // SAFETY: the ID came from tsn_listen and is closed once.
         unsafe { tsn_close_listener(self.id) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn states_come_from_the_status_json() {
+        let state = |json: Value| NodeState::from_status(&json);
+        assert_eq!(state(serde_json::json!({})), NodeState::Starting);
+        assert_eq!(
+            state(serde_json::json!({"BackendState": "NoState"})),
+            NodeState::Starting
+        );
+        assert_eq!(
+            state(serde_json::json!({"BackendState": "NeedsLogin", "AuthURL": ""})),
+            NodeState::NeedsLogin { url: None }
+        );
+        assert_eq!(
+            state(
+                serde_json::json!({"BackendState": "NeedsLogin", "AuthURL": "https://login/a/1"})
+            ),
+            NodeState::NeedsLogin {
+                url: Some("https://login/a/1".into())
+            }
+        );
+        assert_eq!(
+            state(serde_json::json!({"BackendState": "NeedsMachineAuth"})),
+            NodeState::NeedsApproval
+        );
+        let ready = state(serde_json::json!({"BackendState": "Running", "Self": {"Online": true}}));
+        assert!(ready.is_ready());
+        assert_eq!(
+            state(serde_json::json!({"BackendState": "Running", "Self": {"Online": false}})),
+            NodeState::Offline
+        );
+        assert_eq!(
+            state(serde_json::json!({"BackendState": "Stopped"})),
+            NodeState::Offline
+        );
+    }
+
+    #[test]
+    fn failures_after_an_interrupt_say_so() {
+        let daemon = Embedded {
+            interrupts: AtomicU64::new(0),
+        };
+        let before = daemon.interrupts();
+        assert_eq!(
+            daemon.failure(before, ErrorKind::Connect),
+            ErrorKind::Connect
+        );
+        daemon.interrupts.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            daemon.failure(before, ErrorKind::Connect),
+            ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn error_text_is_read_up_to_the_nul() {
+        let mut err = ErrorText::new();
+        assert_eq!(err.text(), "embedded node error");
+        err.0[..5].copy_from_slice(b"boom\0");
+        assert_eq!(err.text(), "boom");
     }
 }

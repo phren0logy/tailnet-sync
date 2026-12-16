@@ -12,7 +12,12 @@
 //     side uses ordinary file descriptors with read and write deadlines.
 //
 // Every function returns 0 or a valid result on success. On failure it
-// returns -1 (or NULL) and the error text is available from tsn_error.
+// returns -1 (or NULL) and writes the error text to the caller's errbuf, so
+// concurrent calls never see each other's errors.
+//
+// tsn_interrupt ends everything in flight at once: pending dials and
+// accepts, open connections and listeners. Apps call it before the system
+// suspends them.
 package main
 
 /*
@@ -39,25 +44,25 @@ import (
 var (
 	mu        sync.Mutex
 	server    *tsnet.Server
-	lastError string
 	listeners = map[int]net.Listener{}
 	nextID    = 1
+	// Open bridges, tailnet side to local side, closed by tsn_interrupt.
+	conns = map[net.Conn]net.Conn{}
+	// The parent of every dial; tsn_interrupt cancels it and makes a new one.
+	root, cancelRoot = context.WithCancel(context.Background())
 )
 
 // How long one status or whois call may take, like the CLI's 4 s limit.
 const localLimit = 4 * time.Second
 
-func fail(err error) {
-	mu.Lock()
-	lastError = err.Error()
-	mu.Unlock()
-}
-
-//export tsn_error
-func tsn_error() *C.char {
-	mu.Lock()
-	defer mu.Unlock()
-	return C.CString(lastError)
+// fail writes err's text to the caller's buffer, truncated to fit.
+func fail(err error, buf *C.char, size C.int) {
+	if buf == nil || size <= 0 {
+		return
+	}
+	out := unsafe.Slice((*byte)(unsafe.Pointer(buf)), int(size))
+	n := copy(out[:len(out)-1], err.Error())
+	out[n] = 0
 }
 
 //export tsn_free
@@ -70,11 +75,11 @@ func tsn_free(p *C.char) {
 // poll tsn_status and show BackendState and AuthURL to the user.
 //
 //export tsn_start
-func tsn_start(dir, hostname *C.char, ephemeral C.int) C.int {
+func tsn_start(dir, hostname *C.char, ephemeral C.int, errbuf *C.char, errsize C.int) C.int {
 	mu.Lock()
 	defer mu.Unlock()
 	if server != nil {
-		lastError = "the node is already started"
+		fail(errors.New("the node is already started"), errbuf, errsize)
 		return -1
 	}
 	s := &tsnet.Server{
@@ -86,7 +91,7 @@ func tsn_start(dir, hostname *C.char, ephemeral C.int) C.int {
 		UserLogf: func(string, ...any) {},
 	}
 	if err := s.Start(); err != nil {
-		lastError = err.Error()
+		fail(err, errbuf, errsize)
 		return -1
 	}
 	server = s
@@ -102,14 +107,14 @@ func node() (*tsnet.Server, error) {
 	return server, nil
 }
 
-func reply(v any, err error) *C.char {
+func reply(v any, err error, errbuf *C.char, errsize C.int) *C.char {
 	if err != nil {
-		fail(err)
+		fail(err, errbuf, errsize)
 		return nil
 	}
 	bytes, err := json.Marshal(v)
 	if err != nil {
-		fail(err)
+		fail(err, errbuf, errsize)
 		return nil
 	}
 	return C.CString(string(bytes))
@@ -118,45 +123,47 @@ func reply(v any, err error) *C.char {
 // tsn_status returns the node's status as JSON, as `tailscale status --json`.
 //
 //export tsn_status
-func tsn_status() *C.char {
+func tsn_status(errbuf *C.char, errsize C.int) *C.char {
 	s, err := node()
 	if err != nil {
-		fail(err)
+		fail(err, errbuf, errsize)
 		return nil
 	}
 	client, err := s.LocalClient()
 	if err != nil {
-		fail(err)
+		fail(err, errbuf, errsize)
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), localLimit)
 	defer cancel()
-	return reply(client.Status(ctx))
+	status, err := client.Status(ctx)
+	return reply(status, err, errbuf, errsize)
 }
 
 // tsn_whois returns who owns addr as JSON, as `tailscale whois --json`.
 //
 //export tsn_whois
-func tsn_whois(addr *C.char) *C.char {
+func tsn_whois(addr *C.char, errbuf *C.char, errsize C.int) *C.char {
 	s, err := node()
 	if err != nil {
-		fail(err)
+		fail(err, errbuf, errsize)
 		return nil
 	}
 	client, err := s.LocalClient()
 	if err != nil {
-		fail(err)
+		fail(err, errbuf, errsize)
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), localLimit)
 	defer cancel()
-	return reply(client.WhoIs(ctx, C.GoString(addr)))
+	who, err := client.WhoIs(ctx, C.GoString(addr))
+	return reply(who, err, errbuf, errsize)
 }
 
 // bridge connects a tailnet connection to one end of a new Unix socket pair
 // and returns the other end, which the caller owns. Closing either side
 // closes both.
-func bridge(conn net.Conn) (C.int, error) {
+func bridge(conn net.Conn, parent context.Context) (C.int, error) {
 	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
 		conn.Close()
@@ -174,6 +181,17 @@ func bridge(conn net.Conn) (C.int, error) {
 		syscall.Close(fds[0])
 		return -1, err
 	}
+	mu.Lock()
+	if parent.Err() != nil {
+		// Interrupted after the dial or accept returned.
+		mu.Unlock()
+		local.Close()
+		conn.Close()
+		syscall.Close(fds[0])
+		return -1, errors.New("interrupted")
+	}
+	conns[conn] = local
+	mu.Unlock()
 	go func() {
 		io.Copy(conn, local)
 		closeWrite(conn)
@@ -182,10 +200,14 @@ func bridge(conn net.Conn) (C.int, error) {
 		io.Copy(local, conn)
 		closeWrite(local)
 		// Both directions are done once the peer has finished sending and
-		// the app has closed its end.
+		// the app has closed its end. An interrupt closes both sides, so
+		// the app's reads and writes fail at once.
 		io.Copy(io.Discard, local)
 		local.Close()
 		conn.Close()
+		mu.Lock()
+		delete(conns, conn)
+		mu.Unlock()
 	}()
 	return C.int(fds[0]), nil
 }
@@ -211,23 +233,26 @@ func address(a net.Addr, out *C.char, size C.int) {
 // returns a file descriptor the caller owns.
 //
 //export tsn_dial
-func tsn_dial(addr *C.char, timeoutMs C.int, local *C.char, size C.int) C.int {
+func tsn_dial(addr *C.char, timeoutMs C.int, local *C.char, size C.int, errbuf *C.char, errsize C.int) C.int {
 	s, err := node()
 	if err != nil {
-		fail(err)
+		fail(err, errbuf, errsize)
 		return -1
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	mu.Lock()
+	parent := root
+	mu.Unlock()
+	ctx, cancel := context.WithTimeout(parent, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 	conn, err := s.Dial(ctx, "tcp", C.GoString(addr))
 	if err != nil {
-		fail(err)
+		fail(err, errbuf, errsize)
 		return -1
 	}
 	address(conn.LocalAddr(), local, size)
-	fd, err := bridge(conn)
+	fd, err := bridge(conn, parent)
 	if err != nil {
-		fail(err)
+		fail(err, errbuf, errsize)
 		return -1
 	}
 	return fd
@@ -237,15 +262,15 @@ func tsn_dial(addr *C.char, timeoutMs C.int, local *C.char, size C.int) C.int {
 // listener ID for tsn_accept and tsn_close_listener.
 //
 //export tsn_listen
-func tsn_listen(port C.int) C.int {
+func tsn_listen(port C.int, errbuf *C.char, errsize C.int) C.int {
 	s, err := node()
 	if err != nil {
-		fail(err)
+		fail(err, errbuf, errsize)
 		return -1
 	}
 	ln, err := s.Listen("tcp", net.JoinHostPort("", strconv.Itoa(int(port))))
 	if err != nil {
-		fail(err)
+		fail(err, errbuf, errsize)
 		return -1
 	}
 	mu.Lock()
@@ -260,24 +285,25 @@ func tsn_listen(port C.int) C.int {
 // node's addresses and returns a file descriptor the caller owns.
 //
 //export tsn_accept
-func tsn_accept(id C.int, remote *C.char, local *C.char, size C.int) C.int {
+func tsn_accept(id C.int, remote *C.char, local *C.char, size C.int, errbuf *C.char, errsize C.int) C.int {
 	mu.Lock()
 	ln := listeners[int(id)]
+	parent := root
 	mu.Unlock()
 	if ln == nil {
-		fail(errors.New("unknown listener"))
+		fail(errors.New("the listener is closed"), errbuf, errsize)
 		return -1
 	}
 	conn, err := ln.Accept()
 	if err != nil {
-		fail(err)
+		fail(err, errbuf, errsize)
 		return -1
 	}
 	address(conn.RemoteAddr(), remote, size)
 	address(conn.LocalAddr(), local, size)
-	fd, err := bridge(conn)
+	fd, err := bridge(conn, parent)
 	if err != nil {
-		fail(err)
+		fail(err, errbuf, errsize)
 		return -1
 	}
 	return fd
@@ -291,6 +317,29 @@ func tsn_close_listener(id C.int) {
 	mu.Unlock()
 	if ln != nil {
 		ln.Close()
+	}
+}
+
+// tsn_interrupt cancels pending dials, closes every listener (waking
+// pending accepts) and closes every open connection. The node itself keeps
+// running; listen again afterwards.
+//
+//export tsn_interrupt
+func tsn_interrupt() {
+	mu.Lock()
+	cancelRoot()
+	root, cancelRoot = context.WithCancel(context.Background())
+	closing := make([]io.Closer, 0, len(listeners)+len(conns))
+	for id, ln := range listeners {
+		closing = append(closing, ln)
+		delete(listeners, id)
+	}
+	for c, local := range conns {
+		closing = append(closing, c, local)
+	}
+	mu.Unlock()
+	for _, c := range closing {
+		c.Close()
 	}
 }
 

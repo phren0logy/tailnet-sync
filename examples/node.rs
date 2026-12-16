@@ -4,6 +4,11 @@
 //!
 //!   cargo run --features embedded --example node -- connect <peer-name>
 //!   cargo run --features embedded --example node -- listen [count]
+//!   cargo run --features embedded --example node -- interrupt <peer-name>
+//!
+//! `interrupt` checks that `Node::interrupt` ends a pending accept, a
+//! pending connect and an open session promptly. The peer should run
+//! `exchange listen 2`.
 //!
 //! The node keeps its state in `$TSN_STATE` (default
 //! `~/.local/state/tailnet-sync-node`) and joins the tailnet as
@@ -16,9 +21,11 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 use tailnet_sync::App;
+use tailnet_sync::ErrorKind;
 use tailnet_sync::MAX_FRAME;
 use tailnet_sync::Policy;
 use tailnet_sync::embedded::Node;
+use tailnet_sync::embedded::NodeState;
 
 const PORT: u16 = 49390;
 const APP: &str = "tailnet-sync-smoke/1";
@@ -36,18 +43,19 @@ fn main() -> Result<()> {
     let started = Instant::now();
     let mut shown = None;
     loop {
-        let login = node.login()?;
-        if login.is_running() {
+        let state = node.state()?;
+        if state.is_ready() {
             break;
         }
-        if login.url.is_some() && login.url != shown {
-            println!("node: log in at {}", login.url.as_deref().unwrap());
-            shown = login.url.clone();
+        if let NodeState::NeedsLogin { url: Some(url) } = &state
+            && shown.as_ref() != Some(url)
+        {
+            println!("node: log in at {url}");
+            shown = Some(url.clone());
         }
         ensure!(
             started.elapsed() < Duration::from_secs(600),
-            "not logged in after 10 minutes (state {})",
-            login.state
+            "not ready after 10 minutes ({state:?})"
         );
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -120,7 +128,63 @@ fn main() -> Result<()> {
                 );
             }
         }
-        _ => println!("usage: node connect <peer-name> | node listen [count]"),
+        Some("interrupt") => {
+            let name = args.get(1).context("interrupt needs a peer name")?;
+            let peer = net
+                .peers
+                .iter()
+                .find(|p| &p.name == name)
+                .with_context(|| format!("{name} is not an eligible peer"))?;
+            // Interrupt `body` from another thread after `delay`, and report
+            // how long the call took to fail and with which kind.
+            let check = |what: &str, delay: u64, body: &dyn Fn() -> tailnet_sync::Result<()>| {
+                let started = Instant::now();
+                let result = std::thread::scope(|s| {
+                    s.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(delay));
+                        node.interrupt();
+                    });
+                    body()
+                });
+                let kind = result.as_ref().err().map(|e| e.kind());
+                println!(
+                    "node: {what} ended after {} ms: {kind:?}",
+                    started.elapsed().as_millis()
+                );
+                ensure!(kind == Some(ErrorKind::Interrupted), "{what}: {result:?}");
+                Ok(())
+            };
+            check("pending accept", 1000, &|| {
+                node.listen(PORT)?.accept().map(drop)
+            })?;
+            // A dial to an offline device waits until the frame deadline
+            // unless interrupted.
+            match net.peers.iter().find(|p| !p.online) {
+                Some(asleep) => check(
+                    &format!("pending connect to {}", asleep.name),
+                    1000,
+                    &|| node.connect(&app, &net, asleep, PORT).map(drop),
+                )?,
+                None => println!("node: no offline peer; skipping the pending connect check"),
+            }
+            check("open session", 1500, &|| {
+                let mut session = node.connect(&app, &net, peer, PORT)?;
+                let frame = vec![7u8; 64 * 1024];
+                loop {
+                    session.send(&frame)?;
+                    session.receive()?;
+                }
+            })?;
+            // The node still works afterwards.
+            let mut session = node.connect(&app, &net, peer, PORT)?;
+            session.send(b"after")?;
+            ensure!(
+                session.receive()? == b"after",
+                "echo after interrupts differs"
+            );
+            println!("node: a new session works after the interrupts");
+        }
+        _ => println!("usage: node connect <peer> | listen [count] | interrupt <peer>"),
     }
     Ok(())
 }

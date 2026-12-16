@@ -23,10 +23,17 @@ enum Probe {
         _ = try call { tsp_start(dir.path, hostname) }
     }
 
-    static func login() throws -> (running: Bool, state: String, url: URL?) {
-        let o = try call { tsp_login() } as? [String: Any] ?? [:]
+    static func state() throws -> (ready: Bool, state: String, url: URL?) {
+        let o = try call { tsp_state() } as? [String: Any] ?? [:]
         let url = (o["url"] as? String).flatMap(URL.init(string:))
-        return (o["running"] as? Bool ?? false, o["state"] as? String ?? "", url)
+        return (o["ready"] as? Bool ?? false, o["state"] as? String ?? "", url)
+    }
+
+    static func interrupt() { tsp_interrupt() }
+
+    static func sendNote(_ peer: String, _ note: String) throws -> String {
+        let o = try call { tsp_send_note(peer, note) } as? [String: Any] ?? [:]
+        return "delivered to \(o["peer"] ?? "?") in \(o["ms"] ?? "?") ms"
     }
 
     struct Peer: Identifiable, Hashable {

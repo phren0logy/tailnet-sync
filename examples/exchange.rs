@@ -39,12 +39,17 @@ fn main() -> Result<()> {
             let count: usize = args.get(1).map_or(Ok(1), |n| n.parse())?;
             let listener = app.listen(&net, PORT)?;
             println!("{os}: listening on port {PORT} for {count} session(s)");
+            let mut net = net.clone();
+            let mut refreshed = Instant::now();
             for _ in 0..count {
                 let incoming = listener.accept()?;
                 let started = Instant::now();
-                // Discover again so devices that joined since the listener
-                // started are recognized.
-                let net = discover()?;
+                // Refresh the device list now and then, so devices that
+                // joined since the listener started are recognized.
+                if refreshed.elapsed().as_secs() >= 10 {
+                    net = discover()?;
+                    refreshed = Instant::now();
+                }
                 let mut session = match incoming.authenticate(&app, &net) {
                     Ok(session) => session,
                     Err(e) => {
@@ -55,6 +60,12 @@ fn main() -> Result<()> {
                 let peer = session.peer().name.clone();
                 let mut frames = 0;
                 while let Ok(frame) = session.receive() {
+                    // Show short text frames, such as the phone app's notes.
+                    if (1..=200).contains(&frame.len())
+                        && let Ok(text) = std::str::from_utf8(&frame)
+                    {
+                        println!("{os}: received {text:?} from {peer}");
+                    }
                     session.send(&frame)?;
                     frames += 1;
                 }

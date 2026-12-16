@@ -154,7 +154,8 @@ durable state, and retry later with a new session. The design notes are in
 - No payload logging, inspection, compression or CRDT logic.
 - No background service, retries, scheduling or peer selection.
 - No IPv6 (peers must have exactly one Tailscale IPv4 address).
-- No Tailscale userspace-networking mode (there is no interface to bind).
+- No Tailscale userspace-networking mode (there is no interface to bind),
+  except through the experimental embedded node below.
 
 ## Platform notes
 
@@ -201,6 +202,29 @@ durable state, and retry later with a new session. The design notes are in
   owns it. A send that would leave by another adapter fails instead of
   leaking (checked on Windows 11, where weak host send and receive were
   off on every adapter).
+
+## Experimental: phones (embedded node)
+
+The `embedded` feature runs Tailscale's own node (Go `tsnet`, built by
+`build.rs`; needs Go 1.25 or later) inside the app, for phones, where the
+system Tailscale app cannot be asked about peers. It is a pilot feature:
+not covered by the 0.2 freeze, and it may change in any release.
+
+- The node logs in once through a Tailscale login link and joins as its own
+  device owned by the user, so desktops on any 0.1 or 0.2 release accept it
+  with no changes, keys or pairing. Identity checks use the node's own
+  status and whois replies, the same JSON the CLI prints.
+- `embedded::Node::start`, then poll `Node::state` (starting, needs login
+  with its URL, needs approval, ready, offline). `discover`, `connect` and
+  `listen` work like their `App` counterparts.
+- iOS suspends a backgrounded app, and the node with it: the phone is then
+  unreachable, and desktops should treat it as temporarily offline. Call
+  `Node::interrupt` when the app leaves the foreground: pending connects and
+  accepts and open sessions fail at once with `ErrorKind::Interrupted`, and
+  listeners close. Listen and sync again when the app returns; the node
+  reconnects by itself within seconds.
+- Results from a real iPhone, and the test app, are in
+  [docs/phone-prototype.md](docs/phone-prototype.md) and `ios/`.
 
 ## Alternatives considered
 

@@ -35,3 +35,20 @@ Findings:
   joined after it started (the exchange example now does this per
   connection; apps already discover periodically).
 - App size: about 23 MB for an unsigned release build (Go node plus Rust).
+
+## Follow-up for the Dashtext pilot
+
+Dashtext found foreground-only sync enough for an iPhone pilot and asked
+for cancellation that never blocks the UI, clear sign-in/ready/offline
+states, and quick resume. Added:
+
+- `Node::interrupt`: ends pending connects and accepts, open sessions and
+  listeners at once, from any thread, with `ErrorKind::Interrupted`. The
+  test app calls it when it goes to the background.
+- `Node::state` returning `NodeState` (starting, needs login with URL,
+  needs approval, ready, offline) in place of Tailscale's raw state name.
+- Error text from the Go shim is now per call, so concurrent calls cannot
+  see each other's errors.
+- The test app saves notes locally, sends each to a peer, keeps any that
+  were interrupted as pending, and retries when the app is active again,
+  to test save-then-lock.
