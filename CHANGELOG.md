@@ -5,7 +5,12 @@
 Experimental, outside the 0.2 freeze: the `embedded` feature, a Tailscale
 node inside the app for phones. `Node` (start, state, discover, connect,
 listen, interrupt), `NodeListener`, `NodeState`. The `node` example and
-the `ios/` test app use it. No change to the 0.2 API or the hello.
+the `ios/` test app use it. Interrupts also cancel identity lookups and
+prevent stale operations from joining the next session.
+
+Additive desktop and embedded API changes include optional `SessionTimings`
+and `Session::set_frame_timeout`. Failed checks and transfers now close
+the stream. The default deadline, eligibility rules and hello are unchanged.
 
 ## 0.2.0 — 2026-12-15
 

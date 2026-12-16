@@ -119,7 +119,10 @@ pub unsafe extern "C" fn tsp_send_note(peer: *const c_char, note: *const c_char)
         let started = Instant::now();
         let mut session = probe.node.connect(&app, &net, peer, PORT)?;
         session.send(note.as_bytes())?;
-        ensure!(session.receive()? == note.as_bytes(), "the echo differs");
+        ensure!(
+            session.receive()? == format!("ack {note}").as_bytes(),
+            "missing note receipt"
+        );
         Ok(json!({ "peer": session.peer().name, "ms": started.elapsed().as_millis() as u64 }))
     })())
 }

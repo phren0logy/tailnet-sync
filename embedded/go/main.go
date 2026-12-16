@@ -42,13 +42,14 @@ import (
 )
 
 var (
-	mu        sync.Mutex
-	server    *tsnet.Server
-	listeners = map[int]net.Listener{}
-	nextID    = 1
+	mu         sync.Mutex
+	server     *tsnet.Server
+	listeners  = map[int]net.Listener{}
+	nextID     = 1
+	generation C.ulonglong
 	// Open bridges, tailnet side to local side, closed by tsn_interrupt.
 	conns = map[net.Conn]net.Conn{}
-	// The parent of every dial; tsn_interrupt cancels it and makes a new one.
+	// The parent of all operations; tsn_interrupt cancels it and makes a new one.
 	root, cancelRoot = context.WithCancel(context.Background())
 )
 
@@ -120,10 +121,31 @@ func reply(v any, err error, errbuf *C.char, errsize C.int) *C.char {
 	return C.CString(string(bytes))
 }
 
+//export tsn_generation
+func tsn_generation() C.ulonglong {
+	mu.Lock()
+	defer mu.Unlock()
+	return generation
+}
+
+func operation(g C.ulonglong) (context.Context, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	if g != generation {
+		return nil, context.Canceled
+	}
+	return root, nil
+}
+
 // tsn_status returns the node's status as JSON, as `tailscale status --json`.
 //
 //export tsn_status
-func tsn_status(errbuf *C.char, errsize C.int) *C.char {
+func tsn_status(g C.ulonglong, errbuf *C.char, errsize C.int) *C.char {
+	parent, err := operation(g)
+	if err != nil {
+		fail(err, errbuf, errsize)
+		return nil
+	}
 	s, err := node()
 	if err != nil {
 		fail(err, errbuf, errsize)
@@ -134,7 +156,7 @@ func tsn_status(errbuf *C.char, errsize C.int) *C.char {
 		fail(err, errbuf, errsize)
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), localLimit)
+	ctx, cancel := context.WithTimeout(parent, localLimit)
 	defer cancel()
 	status, err := client.Status(ctx)
 	return reply(status, err, errbuf, errsize)
@@ -143,7 +165,12 @@ func tsn_status(errbuf *C.char, errsize C.int) *C.char {
 // tsn_whois returns who owns addr as JSON, as `tailscale whois --json`.
 //
 //export tsn_whois
-func tsn_whois(addr *C.char, errbuf *C.char, errsize C.int) *C.char {
+func tsn_whois(g C.ulonglong, addr *C.char, errbuf *C.char, errsize C.int) *C.char {
+	parent, err := operation(g)
+	if err != nil {
+		fail(err, errbuf, errsize)
+		return nil
+	}
 	s, err := node()
 	if err != nil {
 		fail(err, errbuf, errsize)
@@ -154,7 +181,7 @@ func tsn_whois(addr *C.char, errbuf *C.char, errsize C.int) *C.char {
 		fail(err, errbuf, errsize)
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), localLimit)
+	ctx, cancel := context.WithTimeout(parent, localLimit)
 	defer cancel()
 	who, err := client.WhoIs(ctx, C.GoString(addr))
 	return reply(who, err, errbuf, errsize)
@@ -233,15 +260,17 @@ func address(a net.Addr, out *C.char, size C.int) {
 // returns a file descriptor the caller owns.
 //
 //export tsn_dial
-func tsn_dial(addr *C.char, timeoutMs C.int, local *C.char, size C.int, errbuf *C.char, errsize C.int) C.int {
+func tsn_dial(g C.ulonglong, addr *C.char, timeoutMs C.int, local *C.char, size C.int, errbuf *C.char, errsize C.int) C.int {
+	parent, err := operation(g)
+	if err != nil {
+		fail(err, errbuf, errsize)
+		return -1
+	}
 	s, err := node()
 	if err != nil {
 		fail(err, errbuf, errsize)
 		return -1
 	}
-	mu.Lock()
-	parent := root
-	mu.Unlock()
 	ctx, cancel := context.WithTimeout(parent, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 	conn, err := s.Dial(ctx, "tcp", C.GoString(addr))
@@ -262,7 +291,12 @@ func tsn_dial(addr *C.char, timeoutMs C.int, local *C.char, size C.int, errbuf *
 // listener ID for tsn_accept and tsn_close_listener.
 //
 //export tsn_listen
-func tsn_listen(port C.int, errbuf *C.char, errsize C.int) C.int {
+func tsn_listen(g C.ulonglong, port C.int, errbuf *C.char, errsize C.int) C.int {
+	parent, err := operation(g)
+	if err != nil {
+		fail(err, errbuf, errsize)
+		return -1
+	}
 	s, err := node()
 	if err != nil {
 		fail(err, errbuf, errsize)
@@ -274,6 +308,12 @@ func tsn_listen(port C.int, errbuf *C.char, errsize C.int) C.int {
 		return -1
 	}
 	mu.Lock()
+	if parent.Err() != nil {
+		mu.Unlock()
+		ln.Close()
+		fail(context.Canceled, errbuf, errsize)
+		return -1
+	}
 	defer mu.Unlock()
 	id := nextID
 	nextID++
@@ -327,6 +367,7 @@ func tsn_close_listener(id C.int) {
 //export tsn_interrupt
 func tsn_interrupt() {
 	mu.Lock()
+	generation++
 	cancelRoot()
 	root, cancelRoot = context.WithCancel(context.Background())
 	closing := make([]io.Closer, 0, len(listeners)+len(conns))

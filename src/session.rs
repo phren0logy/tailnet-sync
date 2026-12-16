@@ -1,5 +1,6 @@
 //! A short-lived exchange over a Tailscale socket. Both endpoints consult their
 //! own daemon. A hello is a consistency check, never an identity credential.
+use std::cell::Cell;
 #[cfg(test)]
 use std::fs;
 use std::io::ErrorKind as IoKind;
@@ -90,6 +91,7 @@ impl Hello {
 /// A connection a session can run over: a TCP socket for the system
 /// Tailscale daemon, or a local socket bridged to an embedded node.
 pub(crate) trait Stream: Read + Write + Send {
+    fn close(&self);
     fn set_read_timeout(&self, limit: Option<Duration>) -> std::io::Result<()>;
     fn set_write_timeout(&self, limit: Option<Duration>) -> std::io::Result<()>;
     #[cfg(test)]
@@ -97,6 +99,9 @@ pub(crate) trait Stream: Read + Write + Send {
 }
 
 impl Stream for TcpStream {
+    fn close(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Both);
+    }
     fn set_read_timeout(&self, limit: Option<Duration>) -> std::io::Result<()> {
         TcpStream::set_read_timeout(self, limit)
     }
@@ -111,6 +116,9 @@ impl Stream for TcpStream {
 
 #[cfg(unix)]
 impl Stream for std::os::unix::net::UnixStream {
+    fn close(&self) {
+        let _ = self.shutdown(std::net::Shutdown::Both);
+    }
     fn set_read_timeout(&self, limit: Option<Duration>) -> std::io::Result<()> {
         std::os::unix::net::UnixStream::set_read_timeout(self, limit)
     }
@@ -170,9 +178,9 @@ fn retry(mut call: impl FnMut() -> std::io::Result<usize>) -> Result<Option<usiz
     }
 }
 
-fn write(stream: &mut dyn Stream, data: &[u8], limit: usize) -> Result<()> {
+fn write(stream: &mut dyn Stream, data: &[u8], limit: usize, timeout: Duration) -> Result<()> {
     require!(data.len() <= limit, InvalidFrame, "oversized frame");
-    let end = Instant::now() + TIMEOUT;
+    let end = Instant::now() + timeout;
     for mut bytes in [&(data.len() as u32).to_be_bytes()[..], data] {
         while !bytes.is_empty() {
             stream
@@ -188,8 +196,8 @@ fn write(stream: &mut dyn Stream, data: &[u8], limit: usize) -> Result<()> {
     Ok(())
 }
 
-fn read(stream: &mut dyn Stream, limit: usize) -> Result<Vec<u8>> {
-    let end = Instant::now() + TIMEOUT;
+fn read(stream: &mut dyn Stream, limit: usize, timeout: Duration) -> Result<Vec<u8>> {
+    let end = Instant::now() + timeout;
     let mut fill = |mut bytes: &mut [u8]| -> Result<()> {
         while !bytes.is_empty() {
             stream
@@ -240,6 +248,19 @@ fn blocking(stream: &TcpStream) -> std::io::Result<()> {
     stream.set_nonblocking(false)
 }
 
+/// Cumulative timings since diagnostics were enabled, excluding the handshake.
+/// No peer identifiers, frame contents or policy paths are collected.
+#[derive(Default, Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct SessionTimings {
+    /// Time in identity and policy checks, including failed checks.
+    pub verification: Duration,
+    /// Time reading frames, including waiting for the sender.
+    pub reading: Duration,
+    /// Time writing frames to the local socket.
+    pub writing: Duration,
+}
+
 /// One authenticated, policy-checked exchange with one peer.
 ///
 /// Both ends verify the socket's peer address with their own Tailscale
@@ -248,12 +269,16 @@ fn blocking(stream: &TcpStream) -> std::io::Result<()> {
 /// repeats the daemon and policy checks, so an exclusion, a disabled policy,
 /// an account switch or a reassigned address ends the session at the next
 /// frame. Frames are opaque byte strings of at most [`MAX_FRAME`] bytes, each
-/// with its own 12 second deadline. Discard the session after any error; the
+/// with a 12 second default deadline. A failed check, send or receive closes the
+/// stream and subsequent operations return the original error kind. The
 /// app owns retries and durable receipts.
 ///
 /// Open one with [`App::connect`](crate::App::connect) or
 /// [`Incoming::authenticate`](crate::Incoming::authenticate).
 pub struct Session {
+    failed: Cell<Option<ErrorKind>>,
+    timeout: Duration,
+    timings: Cell<Option<SessionTimings>>,
     stream: Box<dyn Stream>,
     remote: IpAddr,
     network: Network,
@@ -298,9 +323,12 @@ impl Session {
                 version: None,
             };
             let bytes = serde_json::to_vec(&hello).context("encode hello")?;
-            write(stream.as_mut(), &bytes, MAX_HELLO)?;
-            hello.check(&read(stream.as_mut(), MAX_HELLO)?)?;
+            write(stream.as_mut(), &bytes, MAX_HELLO, TIMEOUT)?;
+            hello.check(&read(stream.as_mut(), MAX_HELLO, TIMEOUT)?)?;
             Ok(Self {
+                failed: Cell::new(None),
+                timeout: TIMEOUT,
+                timings: Cell::new(None),
                 stream,
                 remote,
                 network: net.clone(),
@@ -322,22 +350,74 @@ impl Session {
         &self.network.tailnet
     }
 
+    /// Set the deadline for each subsequent frame (1 ms to 120 s).
+    /// Does not change the peer, handshake, or identity lookup timeouts.
+    pub fn set_frame_timeout(&mut self, timeout: Duration) -> crate::Result<()> {
+        require!(
+            (Duration::from_millis(1)..=Duration::from_secs(120)).contains(&timeout),
+            InvalidArgument,
+            "frame timeout outside 1 ms to 120 s"
+        );
+        self.timeout = timeout;
+        Ok(())
+    }
+
+    /// Start or reset local timing collection.
+    pub fn enable_timings(&mut self) {
+        self.timings.set(Some(SessionTimings::default()));
+    }
+    /// Read the counters, or None when collection is disabled.
+    pub fn timings(&self) -> Option<SessionTimings> {
+        self.timings.get()
+    }
+
+    fn active(&self) -> crate::Result<()> {
+        if let Some(kind) = self.failed.get() {
+            return Err(Error::new(kind, "session already failed"));
+        }
+        Ok(())
+    }
+
+    fn finish<T>(
+        &self,
+        result: crate::Result<T>,
+        start: Option<Instant>,
+        charge: impl FnOnce(&mut SessionTimings, Duration),
+    ) -> crate::Result<T> {
+        if let (Some(start), Some(mut t)) = (start, self.timings.get()) {
+            charge(&mut t, start.elapsed());
+            self.timings.set(Some(t));
+        }
+        if let Err(e) = &result {
+            self.failed.set(Some(e.kind()));
+            self.stream.close();
+        }
+        result
+    }
+
     /// Re-verify the peer with the daemon and reload the policy. Each call
     /// runs `tailscale status` and two `tailscale whois` lookups.
     pub fn check(&self) -> crate::Result<()> {
+        self.active()?;
+        let start = self.timings.get().map(|_| Instant::now());
         let check = || -> Result<()> {
             let peer = verify_from(self.daemon.as_ref(), &self.network, self.remote)?;
             require!(peer.id == self.peer.id, PeerChanged, "peer changed");
             Policy::load(&self.policy)?.check(&self.network.tailnet, &self.peer.id)?;
             Ok(())
         };
-        check().or_kind(ErrorKind::PeerChanged)
+        self.finish(check().or_kind(ErrorKind::PeerChanged), start, |t, d| {
+            t.verification += d
+        })
     }
 
     /// Check, then send one frame.
     pub fn send(&mut self, data: &[u8]) -> crate::Result<()> {
         self.check()?;
-        write(self.stream.as_mut(), data, MAX_FRAME).or_kind(ErrorKind::Interrupted)
+        let start = self.timings.get().map(|_| Instant::now());
+        let result = write(self.stream.as_mut(), data, MAX_FRAME, self.timeout)
+            .or_kind(ErrorKind::Interrupted);
+        self.finish(result, start, |t, d| t.writing += d)
     }
 
     /// Receive one frame, then check. A frame that arrives after the peer
@@ -346,7 +426,11 @@ impl Session {
     /// read: it would only fail sooner, at the cost of a second daemon
     /// round per frame.)
     pub fn receive(&mut self) -> crate::Result<Vec<u8>> {
-        let data = read(self.stream.as_mut(), MAX_FRAME).or_kind(ErrorKind::Interrupted)?;
+        self.active()?;
+        let start = self.timings.get().map(|_| Instant::now());
+        let result =
+            read(self.stream.as_mut(), MAX_FRAME, self.timeout).or_kind(ErrorKind::Interrupted);
+        let data = self.finish(result, start, |t, d| t.reading += d)?;
         self.check()?;
         Ok(data)
     }
@@ -435,14 +519,14 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0")?;
         let mut a = TcpStream::connect(l.local_addr()?)?;
         let mut b = l.accept()?.0;
-        write(&mut a, b"ok", 2)?;
-        assert_eq!(read(&mut b, 2)?, b"ok");
-        assert!(write(&mut a, b"abc", 2).is_err());
+        write(&mut a, b"ok", 2, TIMEOUT)?;
+        assert_eq!(read(&mut b, 2, TIMEOUT)?, b"ok");
+        assert!(write(&mut a, b"abc", 2, TIMEOUT).is_err());
         a.write_all(&u32::MAX.to_be_bytes())?;
-        assert!(read(&mut b, MAX_FRAME).is_err());
+        assert!(read(&mut b, MAX_FRAME, TIMEOUT).is_err());
         a.write_all(&[0, 0, 0, 2, 1])?;
         drop(a);
-        assert!(read(&mut b, 2).is_err());
+        assert!(read(&mut b, 2, TIMEOUT).is_err());
         Ok(())
     }
 
@@ -470,7 +554,7 @@ mod tests {
         let reader = std::thread::spawn(move || {
             // SAFETY: pthread_self has no preconditions.
             tx.send(unsafe { libc::pthread_self() }).unwrap();
-            read(&mut b, 16)
+            read(&mut b, 16, TIMEOUT)
         });
         let thread = rx.recv()?;
         for _ in 0..5 {
@@ -478,7 +562,7 @@ mod tests {
             // SAFETY: the reader thread is alive until it receives a frame.
             assert_eq!(unsafe { libc::pthread_kill(thread, libc::SIGUSR1) }, 0);
         }
-        write(&mut a, b"ok", 16)?;
+        write(&mut a, b"ok", 16, TIMEOUT)?;
         assert_eq!(reader.join().unwrap()?, b"ok");
         Ok(())
     }
@@ -695,6 +779,70 @@ mod tests {
             Ok(())
         }
 
+        #[test]
+        fn partial_frame_timeout_is_terminal() -> Result<()> {
+            let Some((_dir, a, b, listener)) = pair()? else {
+                return Ok(());
+            };
+            let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
+            let (mut server, mut client) = (server?, client?);
+            assert!(server.timings().is_none());
+            server.enable_timings();
+            assert!(server.set_frame_timeout(Duration::ZERO).is_err());
+            assert!(server.set_frame_timeout(Duration::MAX).is_err());
+            server.send(b"test")?;
+            assert_eq!(client.receive()?, b"test");
+            client.stream.write_all(&[0, 0, 0, 4, 1])?;
+            server.set_frame_timeout(Duration::from_millis(30))?;
+            assert_eq!(server.receive().unwrap_err().kind(), ErrorKind::Timeout);
+            let t = server.timings().unwrap();
+            assert!(t.reading >= Duration::from_millis(30) && !t.verification.is_zero());
+            assert_eq!(
+                server.send(b"retry").unwrap_err().kind(),
+                ErrorKind::Timeout
+            );
+            assert_eq!(server.check().unwrap_err().kind(), ErrorKind::Timeout);
+            assert!(client.receive().is_err());
+            Ok(())
+        }
+
+        // Manual slow-link experiment: 2 MiB at about 1 Mbit/s.
+        #[test]
+        #[ignore = "takes about 29 seconds"]
+        fn slow_frame_deadlines() -> Result<()> {
+            let (_dir, a, b, listener) = pair()?.expect("loopback aliases required");
+            for seconds in [12, 30] {
+                let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
+                let (mut server, mut client) = (server?, client?);
+                server.set_frame_timeout(Duration::from_secs(seconds))?;
+                server.enable_timings();
+                std::thread::scope(|s| -> Result<()> {
+                    let sender = s.spawn(|| -> std::io::Result<()> {
+                        client.stream.write_all(&(MAX_FRAME as u32).to_be_bytes())?;
+                        for _ in 0..128 {
+                            std::thread::sleep(Duration::from_millis(125));
+                            client.stream.write_all(&[7; 16384])?;
+                        }
+                        Ok(())
+                    });
+                    let result = server.receive();
+                    println!(
+                        "{seconds} s deadline, read {:?}",
+                        server.timings().unwrap().reading
+                    );
+                    let sent = sender.join().unwrap();
+                    if seconds == 12 {
+                        assert_eq!(result.unwrap_err().kind(), ErrorKind::Timeout);
+                    } else {
+                        sent?;
+                        assert_eq!(result?, vec![7; MAX_FRAME]);
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
+
         /// Accept one session through the public listener API and check
         /// that its stream blocks again. `prepare` puts the listener in the
         /// mode under test.
@@ -853,9 +1001,7 @@ mod tests {
             a.exclude("b")?;
             assert_eq!(server.check().unwrap_err().kind(), ErrorKind::Excluded);
             assert_eq!(server.send(b"x").unwrap_err().kind(), ErrorKind::Excluded);
-            // The excluded side keeps nothing either: a frame already in
-            // flight is read and then discarded by the check after the read.
-            client.send(b"after")?;
+            assert_eq!(client.receive().unwrap_err().kind(), ErrorKind::Interrupted);
             assert_eq!(server.receive().unwrap_err().kind(), ErrorKind::Excluded);
             // The peer's own policy is independent; it fails on transport.
             Ok(())
@@ -953,22 +1099,23 @@ mod tests {
             server.check()?;
             a.daemon.status.lock().unwrap()["Peer"]["k"]["ID"] = json!("new-owner");
             assert_eq!(server.check().unwrap_err().kind(), ErrorKind::PeerChanged);
+            // Further identity changes need a fresh verification because the session is closed.
+            let verify_error = || {
+                verify_from(a.daemon.as_ref(), &a.net, server.remote)
+                    .or_kind(ErrorKind::PeerChanged)
+                    .unwrap_err()
+                    .kind()
+            };
             a.daemon.status.lock().unwrap()["Peer"] = Value::Null;
-            assert_eq!(server.check().unwrap_err().kind(), ErrorKind::PeerChanged);
+            assert_eq!(verify_error(), ErrorKind::PeerChanged);
             // A whole account switch: both the status and this device's
             // whois reply name the new tailnet.
             a.daemon.status.lock().unwrap()["CurrentTailnet"]["StableID"] = json!("work");
-            assert_eq!(
-                server.check().unwrap_err().kind(),
-                ErrorKind::TailscaleUnavailable
-            );
+            assert_eq!(verify_error(), ErrorKind::TailscaleUnavailable);
             let me: IpAddr = A.parse()?;
             a.daemon.whois.lock().unwrap().get_mut(&me).unwrap()["Node"]["StableTailnetID"] =
                 json!("work");
-            assert_eq!(
-                server.check().unwrap_err().kind(),
-                ErrorKind::TailnetChanged
-            );
+            assert_eq!(verify_error(), ErrorKind::TailnetChanged);
             Ok(())
         }
 

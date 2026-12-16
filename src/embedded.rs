@@ -21,7 +21,6 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use anyhow::Context;
@@ -45,6 +44,7 @@ use crate::tailnet::discover_from;
 // Every call that can fail takes a buffer for its error text, so
 // concurrent calls never see each other's errors.
 unsafe extern "C" {
+    fn tsn_generation() -> u64;
     fn tsn_free(p: *mut c_char);
     fn tsn_start(
         dir: *const c_char,
@@ -53,9 +53,15 @@ unsafe extern "C" {
         err: *mut c_char,
         size: c_int,
     ) -> c_int;
-    fn tsn_status(err: *mut c_char, size: c_int) -> *mut c_char;
-    fn tsn_whois(addr: *const c_char, err: *mut c_char, size: c_int) -> *mut c_char;
+    fn tsn_status(generation: u64, err: *mut c_char, size: c_int) -> *mut c_char;
+    fn tsn_whois(
+        generation: u64,
+        addr: *const c_char,
+        err: *mut c_char,
+        size: c_int,
+    ) -> *mut c_char;
     fn tsn_dial(
+        generation: u64,
         addr: *const c_char,
         timeout_ms: c_int,
         local: *mut c_char,
@@ -63,7 +69,7 @@ unsafe extern "C" {
         err: *mut c_char,
         err_size: c_int,
     ) -> c_int;
-    fn tsn_listen(port: c_int, err: *mut c_char, size: c_int) -> c_int;
+    fn tsn_listen(generation: u64, port: c_int, err: *mut c_char, size: c_int) -> c_int;
     fn tsn_accept(
         id: c_int,
         remote: *mut c_char,
@@ -128,23 +134,33 @@ fn text(buf: &[u8]) -> anyhow::Result<SocketAddr> {
 
 /// The embedded node as the identity source, in place of the CLI.
 struct Embedded {
-    /// Counts interrupts, so a failure that follows one is reported as
-    /// [`ErrorKind::Interrupted`].
-    interrupts: AtomicU64,
+    generation: u64,
 }
 
 impl Embedded {
-    fn interrupts(&self) -> u64 {
-        self.interrupts.load(Ordering::SeqCst)
+    fn current() -> Self {
+        // SAFETY: reads a process-wide counter under the shim mutex.
+        Self {
+            generation: unsafe { tsn_generation() },
+        }
     }
-
-    /// The kind for a failed call that started at interrupt count `before`.
-    fn failure(&self, before: u64, otherwise: ErrorKind) -> ErrorKind {
-        if self.interrupts() == before {
+    fn failure(&self, otherwise: ErrorKind) -> ErrorKind {
+        if self.generation == Self::current().generation {
             otherwise
         } else {
             ErrorKind::Interrupted
         }
+    }
+    fn decode(&self, p: *mut c_char, err: &ErrorText) -> anyhow::Result<Value> {
+        let result = take(p, err);
+        require!(
+            self.generation == Self::current().generation,
+            Interrupted,
+            "node interrupted"
+        );
+        serde_json::from_str(&result.kind(ErrorKind::TailscaleUnavailable)?)
+            .context("invalid node reply")
+            .kind(ErrorKind::TailscaleUnavailable)
     }
 }
 
@@ -152,22 +168,16 @@ impl Daemon for Embedded {
     fn status(&self) -> anyhow::Result<Value> {
         let mut err = ErrorText::new();
         // SAFETY: err outlives the call; its size is passed.
-        let p = unsafe { tsn_status(err.ptr(), err.size()) };
-        let json = take(p, &err).kind(ErrorKind::TailscaleUnavailable)?;
-        serde_json::from_str(&json)
-            .context("invalid node status")
-            .kind(ErrorKind::TailscaleUnavailable)
+        let p = unsafe { tsn_status(self.generation, err.ptr(), err.size()) };
+        self.decode(p, &err)
     }
 
     fn whois(&self, ip: IpAddr) -> anyhow::Result<Value> {
         let addr = CString::new(ip.to_string())?;
         let mut err = ErrorText::new();
         // SAFETY: addr and err outlive the call; err's size is passed.
-        let p = unsafe { tsn_whois(addr.as_ptr(), err.ptr(), err.size()) };
-        let json = take(p, &err).kind(ErrorKind::TailscaleUnavailable)?;
-        serde_json::from_str(&json)
-            .context("invalid node whois reply")
-            .kind(ErrorKind::TailscaleUnavailable)
+        let p = unsafe { tsn_whois(self.generation, addr.as_ptr(), err.ptr(), err.size()) };
+        self.decode(p, &err)
     }
 }
 
@@ -217,13 +227,13 @@ impl NodeState {
 
 /// A Tailscale node running inside this app. Only one per process.
 pub struct Node {
-    daemon: Arc<Embedded>,
+    _private: (),
 }
 
 impl Node {
     /// Start the node, keeping its state (keys, login) in `dir`, under the
     /// device name `hostname`. A new node needs an interactive login: poll
-    /// [`login`](Self::login) and show its URL to the user. An `ephemeral`
+    /// [`state`](Self::state) and show its URL to the user. An `ephemeral`
     /// node is removed from the tailnet soon after it goes offline, and
     /// gets a new device ID each time; use it only for tests.
     pub fn start(dir: &Path, hostname: &str, ephemeral: bool) -> Result<Self> {
@@ -251,18 +261,13 @@ impl Node {
             Ok(())
         };
         start().or_kind(ErrorKind::TailscaleUnavailable)?;
-        Ok(Self {
-            daemon: Arc::new(Embedded {
-                interrupts: AtomicU64::new(0),
-            }),
-        })
+        Ok(Self { _private: () })
     }
 
     /// What the node is doing: starting, waiting for a login (with its
     /// URL), ready, or offline. Poll it to drive the app's sync status.
     pub fn state(&self) -> Result<NodeState> {
-        let status = self
-            .daemon
+        let status = Embedded::current()
             .status()
             .or_kind(ErrorKind::TailscaleUnavailable)?;
         Ok(NodeState::from_status(&status))
@@ -275,21 +280,21 @@ impl Node {
     /// keeps running. Call it when the app is about to be suspended, then
     /// [`listen`](Self::listen) again when it returns.
     pub fn interrupt(&self) {
-        self.daemon.interrupts.fetch_add(1, Ordering::SeqCst);
         // SAFETY: no arguments.
         unsafe { tsn_interrupt() };
     }
 
     /// This node and its eligible peers, like [`discover`](crate::discover).
     pub fn discover(&self) -> Result<Network> {
-        discover_from(self.daemon.as_ref()).or_kind(ErrorKind::TailscaleUnavailable)
+        discover_from(&Embedded::current()).or_kind(ErrorKind::TailscaleUnavailable)
     }
 
     /// Connect to `peer` through this node and authenticate the session,
     /// like [`App::connect`].
     pub fn connect(&self, app: &App, net: &Network, peer: &Device, port: u16) -> Result<Session> {
+        let daemon = Arc::new(Embedded::current());
+        let before = daemon.generation;
         app.precheck(net, peer)?;
-        let before = self.daemon.interrupts();
         let dial = || -> anyhow::Result<Link> {
             let addr = CString::new(SocketAddr::new(peer.ip, port).to_string())?;
             let mut local = [0u8; ADDRESS];
@@ -298,6 +303,7 @@ impl Node {
             // SAFETY: the buffers outlive the call; their sizes are passed.
             let fd = unsafe {
                 tsn_dial(
+                    before,
                     addr.as_ptr(),
                     timeout,
                     local.as_mut_ptr().cast(),
@@ -317,11 +323,11 @@ impl Node {
         };
         let dialed = dial();
         // Checked after the dial, so an interrupt during it counts.
-        let kind = self.daemon.failure(before, ErrorKind::Connect);
+        let kind = daemon.failure(ErrorKind::Connect);
         let link = dialed.kind(kind).or_kind(kind)?;
         Session::open(
             Ok(link),
-            self.daemon.clone(),
+            daemon,
             net,
             Some(&peer.id),
             app.name(),
@@ -331,25 +337,21 @@ impl Node {
 
     /// Listen on `port` on this node's tailnet address.
     pub fn listen(&self, port: u16) -> Result<NodeListener> {
+        let daemon = Arc::new(Embedded::current());
+        let before = daemon.generation;
         let mut err = ErrorText::new();
         // SAFETY: err outlives the call; its size is passed.
-        let id = unsafe { tsn_listen(c_int::from(port), err.ptr(), err.size()) };
+        let id = unsafe { tsn_listen(before, c_int::from(port), err.ptr(), err.size()) };
         if id < 0 {
-            return Err(Error::new(ErrorKind::Bind, err.text()));
+            return Err(Error::new(daemon.failure(ErrorKind::Bind), err.text()));
         }
-        Ok(NodeListener {
-            id,
-            interrupts: self.daemon.interrupts(),
-            daemon: self.daemon.clone(),
-        })
+        Ok(NodeListener { id, daemon })
     }
 }
 
 /// A listener on the embedded node, from [`Node::listen`].
 pub struct NodeListener {
     id: c_int,
-    /// The interrupt count when it was made; any interrupt since closed it.
-    interrupts: u64,
     daemon: Arc<Embedded>,
 }
 
@@ -374,7 +376,7 @@ impl NodeListener {
             )
         };
         if fd < 0 {
-            let kind = self.daemon.failure(self.interrupts, ErrorKind::Listener);
+            let kind = self.daemon.failure(ErrorKind::Listener);
             return Err(Error::new(kind, err.text()));
         }
         // SAFETY: the shim hands over a new socket descriptor we now own.
@@ -440,18 +442,19 @@ mod tests {
 
     #[test]
     fn failures_after_an_interrupt_say_so() {
-        let daemon = Embedded {
-            interrupts: AtomicU64::new(0),
-        };
-        let before = daemon.interrupts();
+        let daemon = Embedded::current();
+        assert_eq!(daemon.failure(ErrorKind::Connect), ErrorKind::Connect);
+        Node { _private: () }.interrupt();
+        assert_eq!(daemon.failure(ErrorKind::Connect), ErrorKind::Interrupted);
+        for result in [daemon.status(), daemon.whois("100.64.0.1".parse().unwrap())] {
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<Error>().unwrap().kind(),
+                ErrorKind::Interrupted
+            );
+        }
         assert_eq!(
-            daemon.failure(before, ErrorKind::Connect),
+            Embedded::current().failure(ErrorKind::Connect),
             ErrorKind::Connect
-        );
-        daemon.interrupts.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(
-            daemon.failure(before, ErrorKind::Connect),
-            ErrorKind::Interrupted
         );
     }
 

@@ -32,8 +32,8 @@ Findings:
   phone as often offline. Background sync would need iOS background tasks
   and is not tested.
 - Each new desktop listener must discover again to recognize a device that
-  joined after it started (the exchange example now does this per
-  connection; apps already discover periodically).
+  joined after it started (the exchange example checks for a refresh on
+  accept after ten seconds; apps already discover periodically).
 - App size: about 23 MB for an unsigned release build (Go node plus Rust).
 
 ## Follow-up for the Dashtext pilot
@@ -52,3 +52,20 @@ states, and quick resume. Added:
 - The test app saves notes locally, sends each to a peer, keeps any that
   were interrupted as pending, and retries when the app is active again,
   to test save-then-lock.
+
+## Follow-up experiments (Linux, 2026-12-16)
+
+- `python3 scripts/bench-localapi.py` reads the real local Linux daemon.
+  After warm-up, 30 samples each of status and two whois calls including JSON
+  decoding took 20.745 ms median (23.087 ms p95) via CLI and 1.495 ms median
+  (1.912 ms p95) over the Unix socket. The script compares selected identity
+  fields and sends no peer traffic. This isolates lookup costs. It does not
+  run the full Rust verifier or prove platform parity. The library still uses
+  the CLI on desktops. Before changing that, test daemon endpoint discovery,
+  permissions, bounded reads and identical eligibility decisions on each OS.
+- `cargo test slow_frame_deadlines -- --ignored --nocapture` sends 2 MiB
+  in 16 KiB chunks 125 ms apart over loopback. The 12 s default timed out
+  at 12.006 s. A 30 s deadline completed in 16.217 s. This synthetic link
+  models a slow sender. Real cellular results above are for whole exchanges,
+  so they do not justify raising the default for everyone. Prefer smaller
+  frames or configure both endpoints for large transfers.

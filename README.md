@@ -112,7 +112,9 @@ fn main() -> anyhow::Result<()> {
 | `Listener::accept` / `try_accept` | The next connection as an `Incoming`, without any Tailscale call. `try_accept` returns `None` when nothing waits (after `set_nonblocking(true)`). Errors mean the listener failed. The OS socket is exposed (`AsFd`, `AsSocket`) for apps that wait on several sources. |
 | `Incoming::peer(&net)` / `authenticate(&app, &net)` | A cheap, advisory lookup of the sender, and the full check (Tailscale, policy, hello) that returns a `Session`. Errors concern that connection only. |
 | `App::connect(&net, &peer, port) -> Session` | Connect and authenticate. |
-| `Session::send` / `receive` | One frame each, at most `MAX_FRAME` (2 MiB), 12 s deadline per frame. The deadline includes waiting for the peer to start sending, so keep work between frames short; a full frame needs roughly 1.4 Mbit/s. |
+| `Session::send` / `receive` | One frame each, at most `MAX_FRAME` (2 MiB), 12 s default deadline per frame. The deadline includes waiting for the peer to start sending, so keep work between frames short; a full frame needs roughly 1.4 Mbit/s. |
+| `Session::set_frame_timeout(Duration)` | Set a local 1 ms–120 s deadline per subsequent data frame. Configure both ends independently. The handshake, connection and daemon limits stay unchanged. |
+| `Session::enable_timings()` / `timings()` | Start or reset cumulative verification, reading and writing durations. Disabled by default. Reading includes waiting for the peer. Writing measures local socket I/O, not delivery. |
 | `Session::peer`, `tailnet`, `check` | The verified peer, the pinned tailnet ID, and an explicit re-check. |
 | `Policy` | `load` and `update` (locked) by path; `pin`, `allows`, `check` (says why not), `exclude`, `include`, `record_sync`. |
 | `App::status(Option<&Network>) -> Status` | A read-only snapshot: `State` (`Off`, `TailnetChanged`, `NotPinned`, `TailscaleUnavailable`, `Ready`) and each known device with its name, exclusion and last sync. |
@@ -124,7 +126,8 @@ Errors are `tailnet_sync::Error`, which works with `?` in `anyhow` code.
 `VersionMismatch`); listener (`AddressInUse`, `Bind`, `Listener`); transfer
 (`Connect`, `Interrupted`, `Timeout`, `InvalidFrame`); policy file
 (`PolicyRead`, `PolicyWrite`). `is_paused()` and `is_transient()` group them.
-Treat any session error as the end of the session: drop it, keep your own
+A failed check, send or receive shuts down the stream. Further checks and
+transfers return the original error kind. Drop the session, keep your own
 durable state, and retry later with a new session. The design notes are in
 [docs/api-0.2.md](docs/api-0.2.md).
 
@@ -220,7 +223,7 @@ not covered by the 0.2 freeze, and it may change in any release.
 - iOS suspends a backgrounded app, and the node with it: the phone is then
   unreachable, and desktops should treat it as temporarily offline. Call
   `Node::interrupt` when the app leaves the foreground: pending connects and
-  accepts and open sessions fail at once with `ErrorKind::Interrupted`, and
+  accepts, identity lookups and open sessions fail at once with `ErrorKind::Interrupted`, and
   listeners close. Listen and sync again when the app returns; the node
   reconnects by itself within seconds.
 - Results from a real iPhone, and the test app, are in

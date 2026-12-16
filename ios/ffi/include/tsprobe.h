@@ -14,7 +14,7 @@ char *tsp_state(void);
 // End pending connects, accepts and sessions at once (before suspension).
 void tsp_interrupt(void);
 // Send one small note to the peer's `exchange` listener and wait for its
-// echo. {"ok": {"peer": "...", "ms": n}}
+// durable acknowledgement. {"ok": {"peer": "...", "ms": n}}
 char *tsp_send_note(const char *peer, const char *note);
 // {"ok": {"me": {...}, "peers": [{"id","name","ip","online"}], "tailnet": "..."}}
 char *tsp_discover(void);

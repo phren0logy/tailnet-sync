@@ -11,6 +11,8 @@
 //! `bench` times `Session::check` on this device, then `count` round trips
 //! (default 50) of 1 KiB frames. Each round trip includes the identity and
 //! policy checks on both devices.
+#[path = "support/notes.rs"]
+mod notes;
 use std::time::Instant;
 
 use anyhow::Context;
@@ -37,6 +39,11 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("listen") => {
             let count: usize = args.get(1).map_or(Ok(1), |n| n.parse())?;
+            let receipts = std::env::var_os("TSP_RECEIPTS").map(std::path::PathBuf::from);
+            if let Some(dir) = &receipts {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut drop_ack = std::env::var_os("TSP_DROP_FIRST_ACK").is_some();
             let listener = app.listen(&net, PORT)?;
             println!("{os}: listening on port {PORT} for {count} session(s)");
             let mut net = net.clone();
@@ -66,7 +73,37 @@ fn main() -> Result<()> {
                     {
                         println!("{os}: received {text:?} from {peer}");
                     }
-                    session.send(&frame)?;
+                    let reply = if let Some(dir) = &receipts
+                        && frame.starts_with(b"note-v1 ")
+                    {
+                        match notes::commit(dir, &session.peer().id, &frame) {
+                            Ok(fresh) => {
+                                println!(
+                                    "note {}",
+                                    if fresh {
+                                        "committed"
+                                    } else {
+                                        "already committed"
+                                    }
+                                );
+                                if fresh && std::mem::take(&mut drop_ack) {
+                                    println!("simulating lost acknowledgement");
+                                    break;
+                                }
+                                [b"ack ".as_slice(), &frame].concat()
+                            }
+                            Err(e) => {
+                                eprintln!("note refused: {e}");
+                                break;
+                            }
+                        }
+                    } else {
+                        frame
+                    };
+                    if let Err(e) = session.send(&reply) {
+                        eprintln!("reply interrupted: {e}");
+                        break;
+                    }
                     frames += 1;
                 }
                 println!(
@@ -109,6 +146,7 @@ fn main() -> Result<()> {
                 session.check()?;
             }
             let check = started.elapsed().as_secs_f64() * 1000.0 / 10.0;
+            session.enable_timings();
             let frame = vec![7u8; 1024];
             let started = Instant::now();
             for _ in 0..count {
@@ -116,6 +154,7 @@ fn main() -> Result<()> {
                 ensure!(session.receive()? == frame, "echo differs");
             }
             let total = started.elapsed().as_secs_f64();
+            println!("local totals: {:?}", session.timings().unwrap());
             println!(
                 "{os}: check {check:.0} ms; {count} round trips of 1 KiB in {:.1} s = {:.0} ms each, {:.1} per second",
                 total,

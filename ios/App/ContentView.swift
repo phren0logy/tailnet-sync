@@ -9,9 +9,14 @@ struct ContentView: View {
     @State private var busy = false
     @State private var started = false
     /// Notes saved on the phone and not yet confirmed by the peer.
-    @State private var pending: [String] = []
+    private struct Journal: Codable {
+        var pending: [String] = []
+        var delivered: [String] = []
+    }
+    @State private var journal = Journal()
+    @State private var journalURL: URL?
+    @State private var resumeRequested = false
     @State private var flushing = false
-    @State private var saved = 0
     @Environment(\.scenePhase) private var phase
     private let notePeer = ProcessInfo.processInfo.environment["TSP_NOTE_PEER"] ?? "strix"
 
@@ -29,8 +34,12 @@ struct ContentView: View {
                         .disabled(busy || me.isEmpty)
                 }
                 Section("Notes for \(notePeer)") {
-                    Button("Save a note") { saveNote() }.disabled(me.isEmpty)
-                    Text(pending.isEmpty ? "Nothing pending" : "Pending: \(pending.joined(separator: ", "))")
+                    Button("Save a note") { saveNote() }.disabled(me.isEmpty || journalURL == nil)
+                    Text(journal.pending.isEmpty ? "Nothing pending" : "Pending: \(journal.pending.joined(separator: ", "))")
+                }
+                Section("Receipts") {
+                    Text("Confirmed: \(journal.delivered.count)")
+                    Button("Retry pending") { flush() }.disabled(flushing || journal.pending.isEmpty)
                 }
                 Section("Eligible peers (tap to exchange)") {
                     ForEach(peers) { peer in
@@ -51,7 +60,7 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("Tailnet Probe")
-            .toolbar { Button("Refresh") { refresh() }.disabled(!started) }
+            .toolbar { Button("Refresh") { Task { await refresh() } }.disabled(!started) }
         }
         .task { await startNode() }
         .onChange(of: phase) { newPhase in
@@ -61,6 +70,7 @@ struct ContentView: View {
                 Probe.interrupt()
             case .active:
                 note("active")
+                resumeRequested = flushing
                 flush()
             default:
                 break
@@ -71,17 +81,29 @@ struct ContentView: View {
     /// Save locally first, then try to deliver; anything interrupted stays
     /// pending and is retried when the app is active again.
     private func saveNote() {
-        saved += 1
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        let text = "note-\(saved) \(formatter.string(from: Date()))"
-        pending.append(text)
+        let text = "note-v1 " + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        var updated = journal
+        updated.pending.append(text)
+        guard store(updated) else { return }
         note("saved \(text)")
         flush()
     }
 
+    private func store(_ updated: Journal) -> Bool {
+        guard let url = journalURL else { return false }
+        do {
+            try JSONEncoder().encode(updated).write(to: url, options: .atomic)
+            journal = updated
+            return true
+        } catch {
+            note("journal write failed: \(error)")
+            return false
+        }
+    }
+
     private func flush() {
-        guard !flushing, let next = pending.first, !me.isEmpty else { return }
+        guard phase == .active, !flushing, let next = journal.pending.first, !me.isEmpty else { return }
+        resumeRequested = false
         flushing = true
         let peer = notePeer
         DispatchQueue.global().async {
@@ -91,11 +113,15 @@ struct ContentView: View {
                 flushing = false
                 switch result {
                 case .success(let msg):
-                    pending.removeAll { $0 == next }
+                    var updated = journal
+                    updated.pending.removeFirst()
+                    updated.delivered.append(next)
+                    guard store(updated) else { return }
                     note("\(next) \(msg)")
                     flush()
                 case .failure(let error):
                     note("\(next) still pending: \(error)")
+                    if resumeRequested { flush() }
                 }
             }
         }
@@ -122,6 +148,11 @@ struct ContentView: View {
             .appendingPathComponent("tailnet-sync", isDirectory: true)
         do {
             try await Task.detached { try Probe.start(dir: dir, hostname: "tailnet-sync-phone") }.value
+            let file = dir.appendingPathComponent("probe-notes.json")
+            if FileManager.default.fileExists(atPath: file.path) {
+                journal = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: file))
+            }
+            journalURL = file
             started = true
             state = "Starting"
         } catch {
@@ -129,23 +160,25 @@ struct ContentView: View {
             return
         }
         // Poll until logged in, then list peers.
-        while true {
+        while !Task.isCancelled {
             if let l = try? await Task.detached(operation: { try Probe.state() }).value {
                 if l.state != state { note("state \(l.state)") }
                 state = l.state
                 let url = l.ready ? nil : l.url
-                if let url, url != loginURL { note("log in at \(url.absoluteString)") }
+                if let url, url != loginURL { note("login required") }
                 loginURL = url
                 if l.ready { break }
             }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
         for _ in 0..<30 {
-            refresh()
+            guard !Task.isCancelled else { return }
+            await refresh()
             if !peers.isEmpty { break }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
         note("running as \(me), peers: \(peers.map(\.name).joined(separator: ", "))")
+        flush()
         // For unattended tests: TSP_CONNECT=<peer> or TSP_LISTEN=1 at launch.
         let env = ProcessInfo.processInfo.environment
         if let peer = env["TSP_CONNECT"] {
@@ -155,9 +188,9 @@ struct ContentView: View {
         }
     }
 
-    private func refresh() {
+    private func refresh() async {
         do {
-            let d = try Probe.discover()
+            let d = try await Task.detached { try Probe.discover() }.value
             me = d.me
             peers = d.peers
         } catch {

@@ -17,6 +17,7 @@ pub use error::Result;
 pub use policy::Policy;
 pub use session::MAX_FRAME;
 pub use session::Session;
+pub use session::SessionTimings;
 pub use status::PeerStatus;
 pub use status::State;
 pub use status::Status;
