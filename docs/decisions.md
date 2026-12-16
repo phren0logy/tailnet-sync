@@ -3,6 +3,16 @@
 Product decisions made by the project owner. Revisit them only when the
 situation they describe changes.
 
+## 2026-12-16 — Embedded-only alpha
+
+The 0.3 line uses a persistent tsnet identity for each installation on
+every platform. This supersedes the earlier desktop-only and system-node
+decisions for new development. The 0.2 release remains unchanged. Separate
+logins and device entries are an accepted cost. Keep same-owner eligibility,
+tailnet pinning, per-app exclusions, the wire format and application-owned
+receipts. Old exclusions do not transfer automatically to a new node ID.
+See the [backend review](alternatives.md).
+
 ## 2026-12-13
 
 - **Only the same owner's devices sync.** Peers must be owned by the same

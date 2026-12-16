@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "tailnet-sync"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -188,7 +188,6 @@ dependencies = [
  "serde_json",
  "socket2",
  "tempfile",
- "windows-sys",
 ]
 
 [[package]]

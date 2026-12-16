@@ -2,8 +2,9 @@
 
 [package]
 name = "tailnet-sync"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 edition = "2024"
+links = "tsn"
 rust-version = "1.89"
 description = "Tailscale-verified, policy-checked framed sessions between one person's devices"
 license = "MIT"
@@ -12,24 +13,12 @@ readme = "README.md"
 keywords = ["tailscale", "sync", "tailnet"]
 publish = false
 
-[features]
-# Experimental: run an embedded Tailscale node in the app (for phones and
-# userspace networking). Needs Go to build. Not part of the 0.2 API freeze.
-embedded = []
-
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-socket2 = { version = "0.6", features = ["all"] }
 tempfile = "3"
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[dev-dependencies]
+socket2 = "0.6"
 libc = "0.2"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
-
-[[example]]
-name = "node"
-required-features = ["embedded"]

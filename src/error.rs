@@ -10,7 +10,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    /// Tailscale is not installed, not running, logged out, too slow, or
+    /// Tailscale is starting, offline, logged out, too slow, or
     /// gave a reply this crate cannot use.
     TailscaleUnavailable,
     /// The app's policy has sync turned off.

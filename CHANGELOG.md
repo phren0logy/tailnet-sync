@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased (branch `phone-proto`)
+## 0.3.0-alpha.1 — Unreleased (branch `embedded-only`)
+
+Breaking change. Start one persistent `Node` per application process.
+Use its discovery, connect, listen and interrupt methods. The system CLI,
+interface binding, native listener handles and optional feature are gone.
+Go tsnet now serves all connections directly. Existing policies still pin
+the same tailnet, but each installation has a new node ID. Review exclusions
+before migration. Wire compatibility with 0.2 is retained.
+
+## Earlier prototype (branch `phone-proto`)
 
 Experimental, outside the 0.2 freeze: the `embedded` feature, a Tailscale
 node inside the app for phones. `Node` (start, state, discover, connect,

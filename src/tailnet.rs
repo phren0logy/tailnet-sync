@@ -1,14 +1,7 @@
 //! The local Tailscale daemon is the identity authority. Request bodies, DNS
 //! lookups and client-supplied headers are never sources of peer identity.
 use std::collections::HashSet;
-use std::io::Read;
 use std::net::IpAddr;
-use std::path::PathBuf;
-use std::process::Command;
-use std::process::Stdio;
-use std::sync::mpsc;
-use std::time::Duration;
-use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -75,42 +68,9 @@ impl Network {
     }
 }
 
-/// Discover candidates only. Verify the actual socket peer before exchanging
-/// data. Pin the stable tailnet ID with [`Policy::pin`](crate::Policy::pin)
-/// so an account switch pauses sync instead of syncing with another tailnet.
-/// Each call runs `tailscale status` and one `tailscale whois`: a listener
-/// should refresh on a timer or after a failed connection, not for every
-/// incoming connection.
-/// Errors are [`TailscaleUnavailable`](ErrorKind::TailscaleUnavailable).
-pub fn discover() -> crate::Result<Network> {
-    discover_from(&Cli).or_kind(ErrorKind::TailscaleUnavailable)
-}
-
-/// Call with the connected socket's peer_addr().ip() on both sides. Repeat
-/// discovery so an account switch, IP reassignment or removal stops the sync.
-/// Fails with `UnknownPeer`, `PeerChanged`, `LocalIdentityChanged`,
-/// `TailnetChanged` or `TailscaleUnavailable`.
-pub fn verify(network: &Network, ip: IpAddr) -> crate::Result<Device> {
-    verify_from(&Cli, network, ip).or_kind(ErrorKind::PeerChanged)
-}
-
-/// The source of identity facts. Production always uses [`Cli`]; tests
-/// substitute synthetic daemon replies.
 pub(crate) trait Daemon: Send + Sync {
     fn status(&self) -> Result<Value>;
     fn whois(&self, ip: IpAddr) -> Result<Value>;
-}
-
-pub(crate) struct Cli;
-
-impl Daemon for Cli {
-    fn status(&self) -> Result<Value> {
-        cli(&["status", "--json"])
-    }
-
-    fn whois(&self, ip: IpAddr) -> Result<Value> {
-        cli(&["whois", "--json", &ip.to_string()])
-    }
 }
 
 pub(crate) fn discover_from(daemon: &dyn Daemon) -> Result<Network> {
@@ -125,126 +85,6 @@ pub(crate) fn verify_from(daemon: &dyn Daemon, network: &Network, ip: IpAddr) ->
         "unknown socket peer"
     );
     verify_with(network, ip, &daemon.status()?, |ip| daemon.whois(ip))
-}
-
-fn cli(args: &[&str]) -> Result<Value> {
-    let reply = || -> Result<Value> {
-        let program = tailscale().context("cannot find the tailscale command")?;
-        let stdout = run(&program, args, DAEMON_LIMIT)?;
-        serde_json::from_slice(&stdout).context("invalid Tailscale reply")
-    };
-    reply().kind(ErrorKind::TailscaleUnavailable)
-}
-
-/// The Tailscale CLI: the first `tailscale` on `PATH`, then the standard
-/// install locations. Apps started from the macOS Finder or Windows Start
-/// menu often get a short `PATH` without it, and the Mac app's CLI is never
-/// on `PATH` unless the user adds it.
-fn tailscale() -> Option<PathBuf> {
-    let name = if cfg!(windows) {
-        "tailscale.exe"
-    } else {
-        "tailscale"
-    };
-    let on_path = std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(name));
-    on_path.chain(installed()).find(|path| path.is_file())
-}
-
-#[cfg(target_os = "macos")]
-fn installed() -> Vec<PathBuf> {
-    [
-        // The Mac App Store and standalone apps.
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-        // Homebrew on Apple silicon and Intel.
-        "/opt/homebrew/bin/tailscale",
-        "/usr/local/bin/tailscale",
-    ]
-    .map(PathBuf::from)
-    .into()
-}
-
-#[cfg(windows)]
-fn installed() -> Vec<PathBuf> {
-    std::env::var_os("ProgramFiles")
-        .map(|dir| PathBuf::from(dir).join(r"Tailscale\tailscale.exe"))
-        .into_iter()
-        .collect()
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn installed() -> Vec<PathBuf> {
-    vec![
-        PathBuf::from("/usr/bin/tailscale"),
-        PathBuf::from("/usr/sbin/tailscale"),
-    ]
-}
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// How long one `tailscale` command may take before it is killed.
-const DAEMON_LIMIT: Duration = Duration::from_secs(4);
-/// The largest reply accepted from one command.
-const MAX_REPLY: u64 = 16 * 1024 * 1024;
-
-/// Run a command with a deadline, in-process, so no external `timeout`
-/// command is needed. Output is read on its own thread so a large reply
-/// cannot fill the pipe and stall the command. On timeout the command is
-/// killed and the call fails closed.
-fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str], limit: Duration) -> Result<Vec<u8>> {
-    let program = program.as_ref();
-    let name = program.to_string_lossy();
-    let end = Instant::now() + limit;
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Finder launches lack the shell context the macOS app uses to select
-    // CLI mode. Otherwise it can exit successfully with a GUI message.
-    #[cfg(target_os = "macos")]
-    command.env("TAILSCALE_BE_CLI", "1");
-    // Without this, a GUI app flashes a console window for every call.
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("cannot run {name}"))?;
-    let mut stdout = child.stdout.take().context("missing command output")?;
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let read = (&mut stdout)
-            .take(MAX_REPLY + 1)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes);
-        let _ = tx.send(read);
-    });
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= end {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("{name} did not answer within {} s", limit.as_secs());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let left = end
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(100));
-    let bytes = rx
-        .recv_timeout(left)
-        .context("command output did not finish")??;
-    ensure!(bytes.len() as u64 <= MAX_REPLY, "oversized {name} reply");
-    ensure!(status.success(), "Tailscale identity unavailable");
-    Ok(bytes)
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -585,32 +425,6 @@ mod tests {
         assert!(verify_with(&net, ip, &s, reply).is_err());
         s["Peer"] = Value::Null;
         assert!(verify_with(&net, ip, &s, reply).is_err());
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_requests_cli_mode_for_the_child() -> Result<()> {
-        let output = run("/usr/bin/printenv", &["TAILSCALE_BE_CLI"], DAEMON_LIMIT)?;
-        assert_eq!(output, b"1\n");
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn commands_are_bounded_without_an_external_timeout() -> Result<()> {
-        let limit = Duration::from_millis(300);
-        // A reply larger than a pipe buffer must not stall the command.
-        let big = run("head", &["-c", "1000000", "/dev/zero"], limit)?;
-        assert_eq!(big.len(), 1_000_000);
-        // A hung command is killed at the deadline.
-        let started = Instant::now();
-        let error = run("sleep", &["10"], limit).unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(2), "{error:#}");
-        assert!(format!("{error:#}").contains("did not answer"));
-        // Failure and a missing program both fail closed.
-        assert!(run("false", &[], limit).is_err());
-        assert!(run("tailnet-sync-no-such-program", &[], limit).is_err());
         Ok(())
     }
 

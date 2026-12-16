@@ -1,6 +1,6 @@
 # Phone prototype results (2026-12-15)
 
-Branch `phone-proto`. An embedded Tailscale node (Go `tsnet`, feature
+Historical results on branch `phone-proto` (including the CLI benchmark script). An embedded Tailscale node (Go `tsnet`, feature
 `embedded`) inside a SwiftUI test app (`ios/`), talking to an unchanged
 v0.2.0 desktop running `examples/exchange.rs`. Each exchange sends frames of
 0 B, 5 B, 1 MiB and 2 MiB and checks the echoes, with the usual identity and

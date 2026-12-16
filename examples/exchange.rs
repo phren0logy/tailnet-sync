@@ -1,3 +1,4 @@
+//! Set TSN_STATE to a private per-install directory. The node prints a login URL on first use.
 //! Smoke test between two real devices on the same tailnet.
 //!
 //! On one device:     cargo run --example exchange -- listen [count]
@@ -13,7 +14,7 @@
 //! policy checks on both devices.
 #[path = "support/notes.rs"]
 mod notes;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use anyhow::Result;
@@ -21,19 +22,76 @@ use anyhow::ensure;
 use tailnet_sync::App;
 use tailnet_sync::MAX_FRAME;
 use tailnet_sync::Policy;
-use tailnet_sync::discover;
+use tailnet_sync::{ErrorKind, Node, NodeState};
 
 const PORT: u16 = 49390;
 const APP: &str = "tailnet-sync-smoke/1";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Unknown commands must not start or register a node.
+    ensure!(
+        matches!(
+            args.first().map(String::as_str),
+            Some("listen" | "connect" | "bench" | "interrupt")
+        ),
+        "usage: exchange listen [count] | connect <peer-name> | bench <peer-name> [count] | interrupt <peer-name>"
+    );
+    let state = std::env::var_os("TSN_STATE").map_or_else(
+        || {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .expect("HOME or USERPROFILE");
+            std::path::PathBuf::from(home).join(".local/state/tailnet-sync-node")
+        },
+        Into::into,
+    );
+    let hostname = std::env::var("TSN_HOSTNAME").unwrap_or_else(|_| "tailnet-sync-node".into());
+    let node = Node::start(&state, &hostname, false)?;
+    let started = Instant::now();
+    let mut shown = None;
+    loop {
+        let state = node.state()?;
+        if state.is_ready() {
+            break;
+        }
+        if let NodeState::NeedsLogin { url: Some(url) } = &state
+            && shown.as_ref() != Some(url)
+        {
+            println!("node: log in at {url}");
+            shown = Some(url.clone());
+        }
+        ensure!(
+            started.elapsed() < Duration::from_secs(600),
+            "not ready after 10 minutes ({state:?})"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // A running node can need a moment before its peers appear.
+    let net = loop {
+        let net = node.discover()?;
+        if !net.peers.is_empty() || started.elapsed() > Duration::from_secs(30) {
+            break net;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    println!(
+        "node: running as {} ({}), {} eligible peers: {}",
+        net.me.name,
+        net.me.ip,
+        net.peers.len(),
+        net.peers
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     let dir = tempfile::tempdir()?;
     // TAILNET_SYNC_SMOKE_APP overrides the namespace, to check that two
     // different namespaces refuse each other.
     let name = std::env::var("TAILNET_SYNC_SMOKE_APP").unwrap_or_else(|_| APP.to_owned());
     let app = App::new(name, dir.path().join("policy.json"))?;
-    let net = discover()?;
+
     Policy::update(app.policy_path(), |p| p.pin(&net.tailnet))?;
     let os = std::env::consts::OS;
     match args.first().map(String::as_str) {
@@ -44,7 +102,7 @@ fn main() -> Result<()> {
                 std::fs::create_dir_all(dir)?;
             }
             let mut drop_ack = std::env::var_os("TSP_DROP_FIRST_ACK").is_some();
-            let listener = app.listen(&net, PORT)?;
+            let listener = node.listen(PORT)?;
             println!("{os}: listening on port {PORT} for {count} session(s)");
             let mut net = net.clone();
             let mut refreshed = Instant::now();
@@ -54,7 +112,7 @@ fn main() -> Result<()> {
                 // Refresh the device list now and then, so devices that
                 // joined since the listener started are recognized.
                 if refreshed.elapsed().as_secs() >= 10 {
-                    net = discover()?;
+                    net = node.discover()?;
                     refreshed = Instant::now();
                 }
                 let mut session = match incoming.authenticate(&app, &net) {
@@ -120,7 +178,7 @@ fn main() -> Result<()> {
                 .find(|p| &p.name == name)
                 .with_context(|| format!("{name} is not an eligible peer"))?;
             let started = Instant::now();
-            let mut session = app.connect(&net, peer, PORT)?;
+            let mut session = node.connect(&app, &net, peer, PORT)?;
             for size in [0, 5, 1024 * 1024, MAX_FRAME] {
                 let frame: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
                 session.send(&frame)?;
@@ -140,7 +198,7 @@ fn main() -> Result<()> {
                 .iter()
                 .find(|p| &p.name == name)
                 .with_context(|| format!("{name} is not an eligible peer"))?;
-            let mut session = app.connect(&net, peer, PORT)?;
+            let mut session = node.connect(&app, &net, peer, PORT)?;
             let started = Instant::now();
             for _ in 0..10 {
                 session.check()?;
@@ -162,9 +220,63 @@ fn main() -> Result<()> {
                 f64::from(count) / total
             );
         }
-        _ => anyhow::bail!(
-            "usage: exchange listen [count] | exchange connect <peer-name> | exchange bench <peer-name> [count]"
-        ),
+        Some("interrupt") => {
+            let name = args.get(1).context("interrupt needs a peer name")?;
+            let peer = net
+                .peers
+                .iter()
+                .find(|p| &p.name == name)
+                .with_context(|| format!("{name} is not an eligible peer"))?;
+            // Interrupt `body` from another thread after `delay`, and report
+            // how long the call took to fail and with which kind.
+            let check = |what: &str, delay: u64, body: &dyn Fn() -> tailnet_sync::Result<()>| {
+                let started = Instant::now();
+                let result = std::thread::scope(|s| {
+                    s.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(delay));
+                        node.interrupt();
+                    });
+                    body()
+                });
+                let kind = result.as_ref().err().map(|e| e.kind());
+                println!(
+                    "node: {what} ended after {} ms: {kind:?}",
+                    started.elapsed().as_millis()
+                );
+                ensure!(kind == Some(ErrorKind::Interrupted), "{what}: {result:?}");
+                Ok(())
+            };
+            check("pending accept", 1000, &|| {
+                node.listen(PORT)?.accept().map(drop)
+            })?;
+            // A dial to an offline device waits until the frame deadline
+            // unless interrupted.
+            match net.peers.iter().find(|p| !p.online) {
+                Some(asleep) => check(
+                    &format!("pending connect to {}", asleep.name),
+                    1000,
+                    &|| node.connect(&app, &net, asleep, PORT).map(drop),
+                )?,
+                None => println!("node: no offline peer; skipping the pending connect check"),
+            }
+            check("open session", 1500, &|| {
+                let mut session = node.connect(&app, &net, peer, PORT)?;
+                let frame = vec![7u8; 64 * 1024];
+                loop {
+                    session.send(&frame)?;
+                    session.receive()?;
+                }
+            })?;
+            // The node still works afterwards.
+            let mut session = node.connect(&app, &net, peer, PORT)?;
+            session.send(b"after")?;
+            ensure!(
+                session.receive()? == b"after",
+                "echo after interrupts differs"
+            );
+            println!("node: a new session works after the interrupts");
+        }
+        _ => unreachable!("validated command"),
     }
     Ok(())
 }

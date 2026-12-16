@@ -1,19 +1,7 @@
-// Package main is a C-callable shim around Tailscale's embedded node
-// (tsnet), for platforms where the system Tailscale daemon cannot be asked
-// about peers, such as phones. It is built with -buildmode=c-archive and
-// linked into tailnet-sync's `embedded` feature.
-//
-// The shim does as little as possible:
-//
-//   - status and whois return exactly the JSON that `tailscale status
-//     --json` and `tailscale whois --json` print, so the Rust side runs its
-//     unchanged identity checks;
-//   - connections are bridged to one end of a Unix socket pair, so the Rust
-//     side uses ordinary file descriptors with read and write deadlines.
-//
-// Every function returns 0 or a valid result on success. On failure it
-// returns -1 (or NULL) and writes the error text to the caller's errbuf, so
-// concurrent calls never see each other's errors.
+// Package main embeds Tailscale tsnet. Rust owns opaque connection IDs.
+// Go owns the streams and their deadlines. No borrowed buffer is retained.
+// Setup and identity calls use per-call error buffers. Reads and writes
+// return a byte count, -1 for a failed connection or -2 for a timeout.
 //
 // tsn_interrupt ends everything in flight at once: pending dials and
 // accepts, open connections and listeners. Apps call it before the system
@@ -34,7 +22,6 @@ import (
 	"os"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -47,8 +34,7 @@ var (
 	listeners  = map[int]net.Listener{}
 	nextID     = 1
 	generation C.ulonglong
-	// Open bridges, tailnet side to local side, closed by tsn_interrupt.
-	conns = map[net.Conn]net.Conn{}
+	conns      = map[int]net.Conn{}
 	// The parent of all operations; tsn_interrupt cancels it and makes a new one.
 	root, cancelRoot = context.WithCancel(context.Background())
 )
@@ -187,62 +173,70 @@ func tsn_whois(g C.ulonglong, addr *C.char, errbuf *C.char, errsize C.int) *C.ch
 	return reply(who, err, errbuf, errsize)
 }
 
-// bridge connects a tailnet connection to one end of a new Unix socket pair
-// and returns the other end, which the caller owns. Closing either side
-// closes both.
-func bridge(conn net.Conn, parent context.Context) (C.int, error) {
-	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
-	if err != nil {
-		conn.Close()
-		return -1, err
-	}
-	syscall.CloseOnExec(fds[0])
-	syscall.CloseOnExec(fds[1])
-	noSigPipe(fds[0])
-	file := os.NewFile(uintptr(fds[1]), "tailnet-bridge")
-	local, err := net.FileConn(file)
-	// FileConn duplicates the descriptor; the original is no longer needed.
-	file.Close()
-	if err != nil {
-		conn.Close()
-		syscall.Close(fds[0])
-		return -1, err
-	}
+// Register under the interrupt lock so a late dial cannot outlive cancellation.
+func register(conn net.Conn, parent context.Context) (C.int, error) {
 	mu.Lock()
-	if parent.Err() != nil {
-		// Interrupted after the dial or accept returned.
+	if err := parent.Err(); err != nil {
 		mu.Unlock()
-		local.Close()
 		conn.Close()
-		syscall.Close(fds[0])
-		return -1, errors.New("interrupted")
+		return -1, err
 	}
-	conns[conn] = local
+	id := nextID
+	nextID++
+	conns[id] = conn
 	mu.Unlock()
-	go func() {
-		io.Copy(conn, local)
-		closeWrite(conn)
-	}()
-	go func() {
-		io.Copy(local, conn)
-		closeWrite(local)
-		// Both directions are done once the peer has finished sending and
-		// the app has closed its end. An interrupt closes both sides, so
-		// the app's reads and writes fail at once.
-		io.Copy(io.Discard, local)
-		local.Close()
-		conn.Close()
-		mu.Lock()
-		delete(conns, conn)
-		mu.Unlock()
-	}()
-	return C.int(fds[0]), nil
+	return C.int(id), nil
 }
 
-func closeWrite(c net.Conn) {
-	if cw, ok := c.(interface{ CloseWrite() error }); ok {
-		cw.CloseWrite()
+// The slice borrows the caller's buffer only for the synchronous Read/Write.
+// A timeout is distinct from EOF. Return progress first even on a short read.
+func transfer(id int, data []byte, write bool, limit time.Duration) int {
+	mu.Lock()
+	c := conns[id]
+	mu.Unlock()
+	if c == nil {
+		return -1
+	}
+	deadline := time.Now().Add(limit)
+	var n int
+	var err error
+	if write {
+		if c.SetWriteDeadline(deadline) != nil {
+			return -1
+		}
+		n, err = c.Write(data)
 	} else {
+		if c.SetReadDeadline(deadline) != nil {
+			return -1
+		}
+		n, err = c.Read(data)
+	}
+	if n > 0 || err == nil || errors.Is(err, io.EOF) {
+		return n
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return -2
+	}
+	return -1
+}
+
+//export tsn_read
+func tsn_read(id C.int, buf *C.char, size C.int, nanos C.longlong) C.int {
+	return C.int(transfer(int(id), unsafe.Slice((*byte)(unsafe.Pointer(buf)), int(size)), false, time.Duration(nanos)))
+}
+
+//export tsn_write
+func tsn_write(id C.int, buf *C.char, size C.int, nanos C.longlong) C.int {
+	return C.int(transfer(int(id), unsafe.Slice((*byte)(unsafe.Pointer(buf)), int(size)), true, time.Duration(nanos)))
+}
+
+//export tsn_close
+func tsn_close(id C.int) {
+	mu.Lock()
+	c := conns[int(id)]
+	delete(conns, int(id))
+	mu.Unlock()
+	if c != nil {
 		c.Close()
 	}
 }
@@ -257,7 +251,7 @@ func address(a net.Addr, out *C.char, size C.int) {
 
 // tsn_dial connects to addr ("100.x.y.z:port") over the tailnet with a
 // timeout in milliseconds. It writes this node's local address to local and
-// returns a file descriptor the caller owns.
+// returns a connection ID the caller owns.
 //
 //export tsn_dial
 func tsn_dial(g C.ulonglong, addr *C.char, timeoutMs C.int, local *C.char, size C.int, errbuf *C.char, errsize C.int) C.int {
@@ -279,12 +273,12 @@ func tsn_dial(g C.ulonglong, addr *C.char, timeoutMs C.int, local *C.char, size 
 		return -1
 	}
 	address(conn.LocalAddr(), local, size)
-	fd, err := bridge(conn, parent)
+	idConn, err := register(conn, parent)
 	if err != nil {
 		fail(err, errbuf, errsize)
 		return -1
 	}
-	return fd
+	return idConn
 }
 
 // tsn_listen listens on port on this node's tailnet addresses and returns a
@@ -322,7 +316,7 @@ func tsn_listen(g C.ulonglong, port C.int, errbuf *C.char, errsize C.int) C.int 
 }
 
 // tsn_accept waits for the next connection. It writes the peer's and this
-// node's addresses and returns a file descriptor the caller owns.
+// node's addresses and returns a connection ID the caller owns.
 //
 //export tsn_accept
 func tsn_accept(id C.int, remote *C.char, local *C.char, size C.int, errbuf *C.char, errsize C.int) C.int {
@@ -341,12 +335,12 @@ func tsn_accept(id C.int, remote *C.char, local *C.char, size C.int, errbuf *C.c
 	}
 	address(conn.RemoteAddr(), remote, size)
 	address(conn.LocalAddr(), local, size)
-	fd, err := bridge(conn, parent)
+	idConn, err := register(conn, parent)
 	if err != nil {
 		fail(err, errbuf, errsize)
 		return -1
 	}
-	return fd
+	return idConn
 }
 
 //export tsn_close_listener
@@ -375,8 +369,9 @@ func tsn_interrupt() {
 		closing = append(closing, ln)
 		delete(listeners, id)
 	}
-	for c, local := range conns {
-		closing = append(closing, c, local)
+	for id, c := range conns {
+		delete(conns, id)
+		closing = append(closing, c)
 	}
 	mu.Unlock()
 	for _, c := range closing {

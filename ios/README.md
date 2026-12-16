@@ -1,11 +1,11 @@
 # iPhone prototype
 
-A minimal SwiftUI app that runs tailnet-sync's experimental embedded node
-(`--features embedded`) on an iPhone and exchanges frames with a desktop
+A minimal SwiftUI app that runs tailnet-sync's embedded node
+on an iPhone and exchanges frames with a desktop
 running `cargo run --example exchange`. Not part of the library.
 
 Needs a Mac with Xcode, rustup with the `aarch64-apple-ios` and
-`aarch64-apple-ios-sim` targets, Go 1.25 or later, and XcodeGen.
+`aarch64-apple-ios-sim` targets, Go 1.27.5 or later, and XcodeGen.
 
     ./build-rust.sh iphonesimulator   # or iphoneos
     xcodegen
@@ -18,8 +18,12 @@ tailnet as `tailnet-sync-phone`; remove it in the admin console when done.
 
 Run the desktop example from the repository root with a private test directory.
 
+    export TSN_HOSTNAME=tailnet-sync-node
     export TSP_RECEIPTS="$(mktemp -d)"
     TSP_DROP_FIRST_ACK=1 cargo run --example exchange -- listen 20
+
+If the desktop has a different node name, set `TSP_NOTE_PEER` in the
+iOS launch environment to match its MagicDNS label.
 
 The phone writes a synthetic UUID note to its Application Support journal
 before sending. The receiver stores one record per ID and deliberately

@@ -18,7 +18,7 @@ struct ContentView: View {
     @State private var resumeRequested = false
     @State private var flushing = false
     @Environment(\.scenePhase) private var phase
-    private let notePeer = ProcessInfo.processInfo.environment["TSP_NOTE_PEER"] ?? "strix"
+    private let notePeer = ProcessInfo.processInfo.environment["TSP_NOTE_PEER"] ?? "tailnet-sync-node"
 
     var body: some View {
         NavigationStack {

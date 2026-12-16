@@ -1,27 +1,19 @@
-//! Experimental: a Tailscale node embedded in the app, for platforms where
-//! the system Tailscale daemon cannot be asked about peers (phones) or has
-//! no network interface (userspace networking).
-//!
-//! The embedded node is its own device on the tailnet. It logs in as the
-//! user, so it is eligible under the usual same-owner rules, and desktops
-//! need no changes to sync with it. Identity comes from the node's own
-//! status and whois replies, which are the same JSON the `tailscale`
-//! command prints, so the same checks run. Connections arrive as local
-//! socket pairs bridged by the node.
-//!
-//! Not part of the 0.2 API freeze; it may change.
+//! One in-process Tailscale node. All identity checks and network I/O use
+//! the same node for the lifetime of each session.
+use crate::session::Stream;
+use std::cell::Cell;
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::ffi::c_char;
 use std::ffi::c_int;
+use std::io;
 use std::net::IpAddr;
 use std::net::SocketAddr;
-use std::os::fd::FromRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use anyhow::Context;
 use serde_json::Value;
@@ -80,6 +72,66 @@ unsafe extern "C" {
     ) -> c_int;
     fn tsn_close_listener(id: c_int);
     fn tsn_interrupt();
+    fn tsn_read(id: c_int, buf: *mut u8, size: c_int, nanos: i64) -> c_int;
+    fn tsn_write(id: c_int, buf: *const u8, size: c_int, nanos: i64) -> c_int;
+    fn tsn_close(id: c_int);
+}
+
+// A session is sequential. The framing layer sets the remaining deadline
+// immediately before each call, so both directions can share this cell.
+struct Connection {
+    id: c_int,
+    nanos: Cell<i64>,
+}
+impl Connection {
+    fn new(id: c_int) -> Self {
+        Self {
+            id,
+            nanos: Cell::new(TIMEOUT.as_nanos() as i64),
+        }
+    }
+    fn result(n: c_int) -> io::Result<usize> {
+        match n {
+            -2 => Err(io::ErrorKind::TimedOut.into()),
+            n if n < 0 => Err(io::ErrorKind::ConnectionAborted.into()),
+            n => Ok(n as usize),
+        }
+    }
+}
+impl io::Read for Connection {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let len = buf.len().min(c_int::MAX as usize) as c_int;
+        // SAFETY: Go writes at most len bytes and does not retain the buffer.
+        Self::result(unsafe { tsn_read(self.id, buf.as_mut_ptr(), len, self.nanos.get()) })
+    }
+}
+impl io::Write for Connection {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let len = buf.len().min(c_int::MAX as usize) as c_int;
+        // SAFETY: Go only reads the borrowed bytes during this call.
+        Self::result(unsafe { tsn_write(self.id, buf.as_ptr(), len, self.nanos.get()) })
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl Stream for Connection {
+    fn close(&self) {
+        // SAFETY: IDs are owned by Rust and closing an interrupted ID is harmless.
+        unsafe { tsn_close(self.id) }
+    }
+    fn set_read_timeout(&self, limit: Option<Duration>) -> io::Result<()> {
+        self.nanos.set(limit.unwrap_or(TIMEOUT).as_nanos() as i64);
+        Ok(())
+    }
+    fn set_write_timeout(&self, limit: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(limit)
+    }
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 /// Room for "[ipv6]:port" and a NUL.
@@ -132,7 +184,7 @@ fn text(buf: &[u8]) -> anyhow::Result<SocketAddr> {
         .with_context(|| format!("unexpected node address {text:?}"))
 }
 
-/// The embedded node as the identity source, in place of the CLI.
+/// A view of the node tied to a single interrupt generation.
 struct Embedded {
     generation: u64,
 }
@@ -260,7 +312,10 @@ impl Node {
             anyhow::ensure!(status == 0, "{}", err.text());
             Ok(())
         };
-        start().or_kind(ErrorKind::TailscaleUnavailable)?;
+        if let Err(error) = start().or_kind(ErrorKind::TailscaleUnavailable) {
+            STARTED.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
         Ok(Self { _private: () })
     }
 
@@ -284,24 +339,27 @@ impl Node {
         unsafe { tsn_interrupt() };
     }
 
-    /// This node and its eligible peers, like [`discover`](crate::discover).
+    /// This node and its eligible peers. Pin the returned tailnet before use.
     pub fn discover(&self) -> Result<Network> {
         discover_from(&Embedded::current()).or_kind(ErrorKind::TailscaleUnavailable)
     }
 
-    /// Connect to `peer` through this node and authenticate the session,
-    /// like [`App::connect`].
+    /// Connect to `peer` through this node and authenticate the session.
     pub fn connect(&self, app: &App, net: &Network, peer: &Device, port: u16) -> Result<Session> {
         let daemon = Arc::new(Embedded::current());
         let before = daemon.generation;
         app.precheck(net, peer)?;
+        // A Network can be constructed by the caller. Never dial an arbitrary
+        // address through tsnet based on that snapshot alone.
+        crate::tailnet::verify_from(daemon.as_ref(), net, peer.ip)
+            .or_kind(ErrorKind::PeerChanged)?;
         let dial = || -> anyhow::Result<Link> {
             let addr = CString::new(SocketAddr::new(peer.ip, port).to_string())?;
             let mut local = [0u8; ADDRESS];
             let mut err = ErrorText::new();
             let timeout = c_int::try_from(TIMEOUT.as_millis()).unwrap_or(c_int::MAX);
             // SAFETY: the buffers outlive the call; their sizes are passed.
-            let fd = unsafe {
+            let id = unsafe {
                 tsn_dial(
                     before,
                     addr.as_ptr(),
@@ -312,9 +370,8 @@ impl Node {
                     err.size(),
                 )
             };
-            anyhow::ensure!(fd >= 0, "{}", err.text());
-            // SAFETY: the shim hands over a new socket descriptor we now own.
-            let stream = unsafe { UnixStream::from_raw_fd(fd) };
+            anyhow::ensure!(id >= 0, "{}", err.text());
+            let stream = Connection::new(id);
             Ok(Link {
                 stream: Box::new(stream),
                 local: text(&local)?.ip(),
@@ -365,7 +422,7 @@ impl NodeListener {
         let mut local = [0u8; ADDRESS];
         let mut err = ErrorText::new();
         // SAFETY: the buffers outlive the call; their sizes are passed.
-        let fd = unsafe {
+        let id = unsafe {
             tsn_accept(
                 self.id,
                 remote.as_mut_ptr().cast(),
@@ -375,12 +432,11 @@ impl NodeListener {
                 err.size(),
             )
         };
-        if fd < 0 {
+        if id < 0 {
             let kind = self.daemon.failure(ErrorKind::Listener);
             return Err(Error::new(kind, err.text()));
         }
-        // SAFETY: the shim hands over a new socket descriptor we now own.
-        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        let stream = Connection::new(id);
         let addresses =
             || -> anyhow::Result<(SocketAddr, SocketAddr)> { Ok((text(&remote)?, text(&local)?)) };
         let (remote, local) = addresses().or_kind(ErrorKind::Listener)?;
@@ -456,6 +512,20 @@ mod tests {
             Embedded::current().failure(ErrorKind::Connect),
             ErrorKind::Connect
         );
+    }
+
+    #[test]
+    fn invalid_start_does_not_consume_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                Node::start(dir.path(), "invalid\0host", false)
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::TailscaleUnavailable
+            );
+        }
     }
 
     #[test]

@@ -1,4 +1,40 @@
-# Alternatives considered
+# Embedded backend review, 2026-12-16
+
+Use Tailscale's Go [tsnet](https://pkg.go.dev/tailscale.com/tsnet)
+as the only networking backend for the 0.3 alpha. Keep policy, discovery
+validation, framing and application-facing types in Rust. The existing
+Rust consumers still need those APIs. Moving them to Go would require a
+second implementation or a larger cross-language interface for the same
+rules. The name remains provisional.
+
+## Official Rust implementation
+
+Reviewed all 29 public branch heads of
+[tailscale-rs](https://github.com/tailscale/tailscale-rs/branches/all),
+open pull requests, release tags and the crates.io index. The latest
+[tag](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) and
+published crate were 0.7.1. No newer prerelease was listed.
+
+- At main commit [0499070](https://github.com/tailscale/tailscale-rs/commit/04990700e191e4928584b05ef977365f78fa086c),
+  the [Rust API](https://github.com/tailscale/tailscale-rs/blob/04990700e191e4928584b05ef977365f78fa086c/src/lib.rs#L289-L326)
+  already supports peer lookup by name and IP despite the README roadmap.
+  TCP, authentication state and stable node IDs are useful foundations.
+- The [public node record](https://github.com/tailscale/tailscale-rs/blob/04990700e191e4928584b05ef977365f78fa086c/crates/control_plane/ts_control/src/node.rs#L144-L200)
+  lacks the owner ID and stable tailnet ID we verify. A display name or
+  DNS suffix cannot replace a stable account pin. The project still lists
+  [iOS as unsupported](https://github.com/tailscale/tailscale-rs/blob/04990700e191e4928584b05ef977365f78fa086c/README.md#unsupported).
+- The public branches included Node.js bindings (`nrc/node`), custom FFI
+  initialization, TCP half-close, runtime shutdown and performance work.
+  No public branch reviewed supplied both the required identity data and
+  supported iOS builds. This was a source review, not a build of each head.
+
+Revisit when those gaps close. Require the same eligibility tests and
+real phone suspension, reconnection and cross-version exchanges.
+
+## Historical desktop review
+
+The following comparison predates the decision to allow one node per
+installation and applies to the 0.2 desktop architecture only.
 
 Decision, 2026-12-13: build and keep this small crate instead of adopting an
 existing library. We will keep reviewing the options below and revisit the

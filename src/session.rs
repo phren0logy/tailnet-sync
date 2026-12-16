@@ -9,6 +9,7 @@ use std::io::Write;
 use std::net::IpAddr;
 #[cfg(test)]
 use std::net::SocketAddr;
+#[cfg(test)]
 use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
@@ -29,8 +30,6 @@ use crate::error::Error;
 use crate::error::ErrorKind;
 use crate::error::Kind;
 use crate::error::require;
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-use crate::socket;
 use crate::tailnet::Daemon;
 use crate::tailnet::verify_from;
 
@@ -88,16 +87,14 @@ impl Hello {
     }
 }
 
-/// A connection a session can run over: a TCP socket for the system
-/// Tailscale daemon, or a local socket bridged to an embedded node.
+/// An embedded connection or a synthetic stream in tests.
 pub(crate) trait Stream: Read + Write + Send {
     fn close(&self);
     fn set_read_timeout(&self, limit: Option<Duration>) -> std::io::Result<()>;
     fn set_write_timeout(&self, limit: Option<Duration>) -> std::io::Result<()>;
-    #[cfg(test)]
-    fn as_any(&self) -> &dyn std::any::Any;
 }
 
+#[cfg(test)]
 impl Stream for TcpStream {
     fn close(&self) {
         let _ = self.shutdown(std::net::Shutdown::Both);
@@ -108,13 +105,9 @@ impl Stream for TcpStream {
     fn set_write_timeout(&self, limit: Option<Duration>) -> std::io::Result<()> {
         TcpStream::set_write_timeout(self, limit)
     }
-    #[cfg(test)]
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 impl Stream for std::os::unix::net::UnixStream {
     fn close(&self) {
         let _ = self.shutdown(std::net::Shutdown::Both);
@@ -124,10 +117,6 @@ impl Stream for std::os::unix::net::UnixStream {
     }
     fn set_write_timeout(&self, limit: Option<Duration>) -> std::io::Result<()> {
         std::os::unix::net::UnixStream::set_write_timeout(self, limit)
-    }
-    #[cfg(test)]
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
     }
 }
 
@@ -139,11 +128,11 @@ pub(crate) struct Link {
     pub(crate) remote: IpAddr,
 }
 
+#[cfg(test)]
 impl Link {
     /// Prepare a TCP stream: blocking mode for the frame deadlines, no
     /// delayed ACKs, and the addresses the kernel reports.
     pub(crate) fn tcp(stream: TcpStream) -> std::io::Result<Self> {
-        blocking(&stream)?;
         // The length prefix and payload are separate writes; without this,
         // small frames can wait for a delayed ACK (about 40 ms).
         stream.set_nodelay(true)?;
@@ -226,28 +215,6 @@ fn read(stream: &mut dyn Stream, limit: usize, timeout: Duration) -> Result<Vec<
     Ok(bytes)
 }
 
-/// Return a stream to the blocking mode the frame deadlines need.
-///
-/// A stream accepted from a non-blocking listener is itself non-blocking on
-/// macOS and Windows, and every wait would spin the CPU. On Windows a
-/// stream accepted from a listener registered with `WSAEventSelect` also
-/// inherits that registration, and Windows refuses to make it blocking
-/// until the registration is cleared.
-fn blocking(stream: &TcpStream) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawSocket;
-        use windows_sys::Win32::Networking::WinSock::WSAEventSelect;
-        // SAFETY: the socket is open for the duration of the call; a null
-        // event with no network events clears any registration.
-        let status = unsafe { WSAEventSelect(stream.as_raw_socket() as _, 0, 0) };
-        if status != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    stream.set_nonblocking(false)
-}
-
 /// Cumulative timings since diagnostics were enabled, excluding the handshake.
 /// No peer identifiers, frame contents or policy paths are collected.
 #[derive(Default, Clone, Copy, Debug)]
@@ -273,7 +240,7 @@ pub struct SessionTimings {
 /// stream and subsequent operations return the original error kind. The
 /// app owns retries and durable receipts.
 ///
-/// Open one with [`App::connect`](crate::App::connect) or
+/// Open one with [`Node::connect`](crate::Node::connect) or
 /// [`Incoming::authenticate`](crate::Incoming::authenticate).
 pub struct Session {
     failed: Cell<Option<ErrorKind>>,
@@ -396,7 +363,7 @@ impl Session {
     }
 
     /// Re-verify the peer with the daemon and reload the policy. Each call
-    /// runs `tailscale status` and two `tailscale whois` lookups.
+    /// queries node status and both endpoint identities.
     pub fn check(&self) -> crate::Result<()> {
         self.active()?;
         let start = self.timings.get().map(|_| Instant::now());
@@ -583,16 +550,10 @@ mod tests {
         use socket2::Type;
 
         use super::super::*;
-        use crate::socket::dial;
-        use crate::socket::listen;
         use crate::tailnet::discover_from;
 
         const A: &str = "127.0.0.1";
         const B: &str = "127.0.0.2";
-        #[cfg(target_os = "linux")]
-        const LOOPBACK: &str = "lo";
-        #[cfg(target_os = "macos")]
-        const LOOPBACK: &str = "lo0";
 
         struct Fake {
             status: Mutex<Value>,
@@ -732,7 +693,7 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let a = Side::new(dir.path(), ("a", A), ("b", B))?;
             let b = Side::new(dir.path(), ("b", B), ("a", A))?;
-            let listener = listen(&a.net, 0)?;
+            let listener = TcpListener::bind((a.net.me.ip, 0))?;
             Ok(Some((dir, a, b, listener)))
         }
 
@@ -760,8 +721,6 @@ mod tests {
             let Some((_dir, a, b, listener)) = pair()? else {
                 return Ok(());
             };
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            assert_eq!(socket::interface(a.net.me.ip)?, LOOPBACK);
             let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
             let (mut server, mut client) = (server?, client?);
             assert_eq!(server.peer().id, "b");
@@ -843,80 +802,6 @@ mod tests {
             Ok(())
         }
 
-        /// Accept one session through the public listener API and check
-        /// that its stream blocks again. `prepare` puts the listener in the
-        /// mode under test.
-        fn blocks_again(prepare: impl FnOnce(&crate::Listener) -> Result<()>) -> Result<()> {
-            let Some((_dir, a, b, listener)) = pair()? else {
-                return Ok(());
-            };
-            drop(listener);
-            let app = a.app("draft/1");
-            let listener = app.listen(&a.net, 0)?;
-            let port = listener.local_addr()?.port();
-            prepare(&listener)?;
-            assert!(listener.try_accept()?.is_none());
-            let (server, client) = std::thread::scope(|s| {
-                let client = s.spawn(|| b.connect(port, "draft/1"));
-                let incoming = loop {
-                    match listener.try_accept()? {
-                        Some(incoming) => break incoming,
-                        None => std::thread::sleep(Duration::from_millis(5)),
-                    }
-                };
-                // The pre-filter names the peer without asking the daemon.
-                assert_eq!(incoming.peer(&a.net).map(|d| d.id.as_str()), Some("b"));
-                assert_eq!(incoming.peer_addr().ip(), b.net.me.ip);
-                let server = incoming.authenticate_with(a.daemon.clone(), &app, &a.net);
-                Ok::<_, anyhow::Error>((server, client.join().unwrap()))
-            })?;
-            let (server, _client) = (server?, client?);
-            let tcp = server.stream.as_any().downcast_ref::<TcpStream>().unwrap();
-            let mut probe = tcp.try_clone()?;
-            probe.set_read_timeout(Some(Duration::from_millis(100)))?;
-            let started = Instant::now();
-            assert!(probe.read(&mut [0; 1]).is_err());
-            assert!(started.elapsed() >= Duration::from_millis(80));
-            Ok(())
-        }
-
-        #[test]
-        fn a_stream_from_a_polled_listener_blocks_again() -> Result<()> {
-            // Apps poll a non-blocking listener so they can stop it. macOS
-            // and Windows pass that mode on to accepted streams, which would
-            // turn every wait for a frame into a busy loop.
-            blocks_again(|listener| Ok(listener.set_nonblocking(true)?))
-        }
-
-        #[cfg(windows)]
-        #[test]
-        fn a_stream_from_an_event_selected_listener_blocks_again() -> Result<()> {
-            use std::os::windows::io::AsRawSocket;
-
-            use windows_sys::Win32::Networking::WinSock::FD_ACCEPT;
-            use windows_sys::Win32::Networking::WinSock::WSACloseEvent;
-            use windows_sys::Win32::Networking::WinSock::WSACreateEvent;
-            use windows_sys::Win32::Networking::WinSock::WSAEventSelect;
-
-            // Apps that wait on several sources register the listener with
-            // WSAEventSelect. Accepted sockets inherit the registration, and
-            // Windows refuses to make them blocking until it is cleared.
-            // SAFETY: plain WinSock calls on a socket and an event this test
-            // owns; the event is closed after the listener is gone.
-            let event = unsafe { WSACreateEvent() };
-            assert_ne!(event, 0);
-            let result = blocks_again(|listener| {
-                let status =
-                    unsafe { WSAEventSelect(listener.as_raw_socket() as _, event, FD_ACCEPT as _) };
-                anyhow::ensure!(status == 0, "WSAEventSelect failed");
-                Ok(())
-            });
-            unsafe { WSACloseEvent(event) };
-            result
-        }
-
-        /// Sessions over a local socket pair, as an embedded node hands
-        /// them over. Needs no network and no loopback aliases.
         #[cfg(unix)]
         #[test]
         fn sessions_run_over_bridged_local_sockets() -> Result<()> {
@@ -1038,15 +923,21 @@ mod tests {
             fails(server, ErrorKind::SyncOff);
             fs::remove_file(&b.policy)?;
             assert!(!Policy::load(&b.policy)?.allows("home", "a"));
-            fails(
-                b.app("draft/1").connect(&b.net, &b.net.peers[0], 1),
-                ErrorKind::NotPinned,
+            assert_eq!(
+                b.app("draft/1")
+                    .precheck(&b.net, &b.net.peers[0])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::NotPinned
             );
             // A peer that is not in the network is refused before dialing.
             let stranger = Device::new("z", "z", "127.0.0.9".parse()?, true);
-            fails(
-                b.app("draft/1").connect(&b.net, &stranger, 1),
-                ErrorKind::UnknownPeer,
+            assert_eq!(
+                b.app("draft/1")
+                    .precheck(&b.net, &stranger)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::UnknownPeer
             );
             Ok(())
         }
@@ -1129,7 +1020,7 @@ mod tests {
             let me = a.net.me.clone();
             std::thread::scope(|s| {
                 let server = s.spawn(|| a.accept(&listener, "draft/1"));
-                let _local = dial(&a.net, &me, port, TIMEOUT).unwrap();
+                let _local = connect_from(me.ip, (me.ip, port)).unwrap();
                 fails(server.join().unwrap(), ErrorKind::UnknownPeer);
             });
             // Another loopback address that no daemon vouches for.
@@ -1153,64 +1044,6 @@ mod tests {
                 let _c = connect_from(b.net.me.ip, ("127.0.0.4".parse().unwrap(), port)).unwrap();
                 fails(server.join().unwrap(), ErrorKind::LocalIdentityChanged);
             });
-            Ok(())
-        }
-
-        #[test]
-        fn listener_rebinds_after_restart_but_never_shares_a_live_port() -> Result<()> {
-            let Some((_dir, a, b, listener)) = pair()? else {
-                return Ok(());
-            };
-            let port = listener.local_addr()?.port();
-            let in_use = a.app("draft/1").listen(&a.net, port).unwrap_err();
-            assert_eq!(in_use.kind(), ErrorKind::AddressInUse);
-            assert!(in_use.is_listener());
-            let (server, client) = open(&a, &b, &listener, ("draft/1", "draft/1"));
-            let (server, client) = (server?, client?);
-            // Closing the server end first leaves its side in TIME_WAIT.
-            drop(server);
-            std::thread::sleep(Duration::from_millis(50));
-            drop(client);
-            drop(listener);
-            let again = listen(&a.net, port)?;
-            assert_eq!(again.local_addr()?.port(), port);
-            assert!(listen(&a.net, port).is_err());
-            Ok(())
-        }
-
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        #[test]
-        fn interface_lookup_requires_an_owned_address() {
-            // Linux routes all of 127.0.0.0/8 over lo without owning it;
-            // macOS owns 127.0.0.2 once it is aliased for these tests.
-            #[cfg(target_os = "linux")]
-            assert!(socket::interface("127.0.0.2".parse().unwrap()).is_err());
-            assert!(socket::interface("192.0.2.1".parse().unwrap()).is_err());
-        }
-
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        #[test]
-        fn sockets_are_bound_to_the_interface_that_owns_the_address() -> Result<()> {
-            // The kernel then routes only through that interface, so a
-            // connection to a peer address can never follow a LAN, a second
-            // VPN or CGNAT route that overlaps 100.64.0.0/10. (Same-host
-            // traffic still reaches a bound listener; verification rejects
-            // it, see local_address_reuse_is_not_a_peer.) Needs only
-            // 127.0.0.1, so it runs on a stock Mac too.
-            let me = Device::new("a", "a", A.parse()?, true);
-            let net = Network::new(me.clone(), Vec::new(), "home");
-            let listener = listen(&net, 0)?;
-            let stream = dial(&net, &me, listener.local_addr()?.port(), TIMEOUT)?;
-            assert_eq!(stream.local_addr()?.ip(), me.ip);
-            let (listener, stream) = (Socket::from(listener), Socket::from(stream));
-            #[cfg(target_os = "linux")]
-            for socket in [&listener, &stream] {
-                assert_eq!(socket.device()?, Some(LOOPBACK.as_bytes().to_vec()));
-            }
-            #[cfg(target_os = "macos")]
-            for socket in [&listener, &stream] {
-                assert_eq!(socket.device_index_v4()?, Some(socket::index(LOOPBACK)?));
-            }
             Ok(())
         }
     }
